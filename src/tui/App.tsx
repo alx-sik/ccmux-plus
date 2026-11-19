@@ -131,12 +131,6 @@ import { createIdleGcScheduler } from "./utils/idle-gc";
 import { setSpinnerPaused } from "./utils/useStatusIcon";
 import { markStartup, reportStartup } from "../lib/startup-timing";
 import { Text } from "./components/Text";
-import { ProviderUsage } from "./components/ProviderUsage";
-import {
-  loadProviderUsage,
-  PROVIDER_USAGE_REFRESH_MS,
-  type ProviderUsageLines,
-} from "./provider-usage";
 
 /** Long enough to read a sentence that sends the user to the README. The
  *  shared-session refusal is the only place a user hears that a popup on a
@@ -164,7 +158,6 @@ interface AppProps {
   sidebar?: boolean;
   lastSpawnAgent?: string;
   reviewHandback?: Preferences["reviewHandback"];
-  providerUsageLoader?: () => Promise<ProviderUsageLines>;
   /**
    * Agents that declare a `forkCommand` (see `forkableAgentNames`). Gates the
    * Fork action, which is otherwise hidden rather than offered-then-refused.
@@ -315,11 +308,6 @@ export function App(props: AppProps) {
   // Both operands are fixed for the component's lifetime, so this is a plain
   // constant, not a reactive accessor.
   const reviewEnabled = !props.sidebar && hunkAtLaunch;
-  const [providerUsage, setProviderUsage] = createSignal<ProviderUsageLines>({
-    deepseek: "DeepSeek loading…",
-    zai: "Z.AI loading…",
-    minimax: "MiniMax loading…",
-  });
   const store = createTUIStore({
     initialPreview: props.initialPreview,
     iconStyle: props.iconStyle,
@@ -3294,21 +3282,6 @@ export function App(props: AppProps) {
   const visibility = props.sidebar ? createWindowVisibility() : null;
   const isVisible = (): boolean => visibility?.visible() ?? true;
 
-  if (props.sidebar) {
-    const refreshProviderUsage = async () => {
-      const lines = await (props.providerUsageLoader ?? loadProviderUsage)();
-      setProviderUsage(lines);
-    };
-    onMount(() => {
-      void refreshProviderUsage();
-      const timer = setInterval(
-        () => void refreshProviderUsage(),
-        PROVIDER_USAGE_REFRESH_MS,
-      );
-      onCleanup(() => clearInterval(timer));
-    });
-  }
-
   let sseClient: SSEClient | null = null;
   let previewScrollbox: ScrollBoxRenderable | undefined;
   let helpScrollbox: ScrollBoxRenderable | undefined;
@@ -4266,10 +4239,6 @@ export function App(props: AppProps) {
             </Show>
           </Show>
         </box>
-
-        <Show when={props.sidebar}>
-          <ProviderUsage lines={providerUsage()} />
-        </Show>
 
         <Show when={!props.sidebar}>
           <Footer

@@ -828,23 +828,9 @@ describe("App", () => {
 });
 
 describe("App sidebar mode", () => {
-  const providerUsageLoader = async () => ({
-    deepseek: "DeepSeek $4.41",
-    zai: "Z.AI left 5h 0% · 7d 39%",
-    minimax: "MiniMax left 5h 0% · 7d 89%",
-  });
-
   it("renders no footer in sidebar mode", async () => {
-    const frame = await renderApp(30, 20, {
-      sidebar: true,
-      providerUsageLoader,
-    });
+    const frame = await renderApp(30, 20, { sidebar: true });
     expect(frame).toContain("Sessions");
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await setup.renderOnce();
-    expect(setup.captureCharFrame()).toContain("DeepSeek $4.41");
-    expect(setup.captureCharFrame()).toContain("Z.AI left 5h 0% · 7d 39%");
-    expect(setup.captureCharFrame()).toContain("MiniMax left 5h 0% · 7d 89%");
     expect(frame).not.toContain("j/k");
     expect(frame).not.toContain("? help");
   });
