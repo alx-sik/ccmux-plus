@@ -651,7 +651,7 @@ interface TUIState {
   breakpoints?: BreakpointConfig;
   ageFadeAfter?: number;
   groupBy: GroupBy;
-  hideIdle: boolean;
+  stoppedOnly: boolean;
 }
 
 interface TUIStoreOptions {
@@ -674,7 +674,7 @@ interface TUIStoreOptions {
   groupBy?: GroupBy;
   collapsedGroups?: string[];
   pinnedGroups?: string[];
-  hideIdle?: boolean;
+  stoppedOnly?: boolean;
   /** Last agent spawned from the new-session dialog, restored from UIState. */
   lastSpawnAgent?: string;
   sidebar?: boolean;
@@ -877,7 +877,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
    * Write `updates` immediately, carrying any debounced batch with them.
    *
    * Bypassing the queue rather than flushing it loses whatever is sitting in
-   * it: press `f` and then spawn within 300ms and the pending `hideIdle`
+   * it: press `f` and then spawn within 300ms and the pending state
    * dies with the process, because the caller exits as soon as this
    * resolves. Cancelling the timer and folding `pendingUpdates` in turns the
    * exit-adjacent write into a flush of everything outstanding.
@@ -987,7 +987,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
     breakpoints: options.breakpoints,
     ageFadeAfter: options.ageFadeAfter,
     groupBy: options.groupBy ?? DEFAULT_GROUP_BY,
-    hideIdle: options.hideIdle ?? false,
+    stoppedOnly: options.stoppedOnly ?? false,
   });
 
   // Effect: capture pane content for search (debounced)
@@ -1154,12 +1154,11 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
     })),
   );
 
-  // Derived: status-filtered sessions (hide idle toggle, keeps unread/read visible)
   const statusFilteredSessions = trackedMemo("statusFilteredSessions", () => {
     const sorted = sortedSessions();
-    if (!state.hideIdle) return sorted;
+    if (!state.stoppedOnly) return sorted;
     const filtered = sorted.filter(
-      (s) => s.status !== "idle" || s.attentionState !== null,
+      (s) => s.status === "idle" || s.status === "waiting",
     );
     // Preserve reference when filter removes nothing to avoid downstream recomputation
     return filtered.length === sorted.length ? sorted : filtered;
@@ -1593,8 +1592,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
    * Flip a synthetic subprocess invoke row to its terminal outcome and arm
    * the ~6s linger removal. Shared by `finishInvocation` (live finish) and
    * `reconcileInvocations` (a `finished` missed while disconnected). No-op
-   * if the row is already gone. `attentionState` keeps the row past the
-   * hideIdle filter for the duration of its linger window.
+   * if the row is already gone.
    */
   function flipInvokeRowToTerminal(
     invocationId: string,
@@ -2522,13 +2520,13 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
       this.showToast(PROMPT_DISPLAY_LABEL[next]);
     },
 
-    toggleHideIdle() {
-      const next = !state.hideIdle;
-      setState("hideIdle", next);
+    toggleStoppedOnly() {
+      const next = !state.stoppedOnly;
+      setState("stoppedOnly", next);
       setState("selectedSessionId", null);
       setSelectedHeaderKey(null);
-      persistUIState({ hideIdle: next });
-      this.showToast(next ? "Hide Idle ON" : "Hide Idle OFF");
+      persistUIState({ stoppedOnly: next });
+      this.showToast(next ? "Stopped only ON" : "Show all sessions");
     },
 
     cycleGroupBy() {
@@ -2663,8 +2661,9 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
         if (freshState.groupBy !== undefined) {
           setState("groupBy", freshState.groupBy);
         }
-        if (freshState.hideIdle !== undefined) {
-          setState("hideIdle", freshState.hideIdle);
+        const stoppedOnly = freshState.stoppedOnly ?? freshState.hideIdle;
+        if (stoppedOnly !== undefined) {
+          setState("stoppedOnly", stoppedOnly);
         }
         // Only an explicit `promptDisplay` (written by the `p` key) syncs across
         // instances here. The legacy `showPrompt` migration and the config
