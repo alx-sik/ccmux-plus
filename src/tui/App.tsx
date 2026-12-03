@@ -152,7 +152,7 @@ interface AppProps {
   groupBy?: GroupBy;
   collapsedGroups?: string[];
   pinnedGroups?: string[];
-  hideIdle?: boolean;
+  stoppedOnly?: boolean;
   promptDisplay?: PromptDisplay;
   persistent?: boolean;
   sidebar?: boolean;
@@ -323,7 +323,7 @@ export function App(props: AppProps) {
     groupBy: props.groupBy,
     collapsedGroups: props.collapsedGroups,
     pinnedGroups: props.pinnedGroups,
-    hideIdle: props.hideIdle,
+    stoppedOnly: props.stoppedOnly,
     promptDisplay: props.promptDisplay,
     sidebar: props.sidebar,
     lastSpawnAgent: props.lastSpawnAgent,
@@ -3984,7 +3984,7 @@ export function App(props: AppProps) {
             else store.actions.showToast(forkRefusalReason(sessionToFork));
           }
         } else {
-          store.actions.toggleHideIdle();
+          store.actions.toggleStoppedOnly();
         }
         event.preventDefault();
         break;
@@ -4128,12 +4128,12 @@ export function App(props: AppProps) {
         <Header
           sessionCount={store.filteredSessions().length}
           totalCount={
-            store.state.hideIdle ||
+            store.state.stoppedOnly ||
             (store.state.searchMode && store.state.searchQuery)
               ? store.sortedSessions().length
               : undefined
           }
-          hideIdle={store.state.hideIdle}
+          stoppedOnly={store.state.stoppedOnly}
           connectionState={store.state.connectionState}
           daemonDegraded={store.state.daemonHealth.degraded}
           dimmed={store.state.previewFocused}
