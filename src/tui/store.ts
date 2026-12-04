@@ -62,6 +62,7 @@ import {
   NEEDS_YOU_GROUP_KEY,
   aliasedRawKey,
   groupKeyOf,
+  compareTmuxWindowGroups,
   groupSessions,
   normalizeGroupAliases,
   normalizeGroupLayouts,
@@ -742,6 +743,7 @@ interface TUIStoreOptions {
   sidebar?: boolean;
   /** Override state persistence (pass no-op in tests) */
   onPersistState?: (updates: Partial<UIState>) => void | Promise<void>;
+  sidebarTmuxSession?: () => string | null;
   /** How long a finished invoke row lingers before removal. Defaults to
    *  INVOKE_FINISHED_LINGER_MS; lowered in tests. */
   invokeFinishedLingerMs?: number;
@@ -760,11 +762,14 @@ function computePinnedFromOrder(
   aliases: GroupAliases,
 ): string[] {
   // Compute the natural order (no pins)
+  sidebarSession?: string | null,
   const naturalOrder = sortGroups(
-    groupSessions(filtered, groupBy, aliases),
+    groupSessions(filtered, groupBy, aliases, sidebarSession),
     [],
   ).map((g) => g.key);
 
+    false,
+    sidebarSession !== undefined && groupBy === "window" ? compareTmuxWindowGroups : undefined,
   // Only keep keys that exist as current groups (prune stale entries)
   const activeKeys = new Set(naturalOrder);
   const cleaned = desiredOrder.filter((k) => activeKeys.has(k));
@@ -1084,7 +1089,9 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
   );
   /** The current grouping's key for `session`, renames applied. */
   const sessionGroupKey = (session: EnrichedSession): string =>
-    groupKeyOf(session, state.groupBy, groupAliases());
+    groupKeyOf(session, state.groupBy, groupAliases(), sidebarSession());
+  const sidebarSession = () =>
+    options.sidebar ? options.sidebarTmuxSession?.() ?? null : undefined;
   /**
    * The scope to return to, set while the current view was opened by a
    * `W`/`N` jump (or a return to one) narrowed to a repo other than the
@@ -1544,13 +1551,14 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
         "project",
         "cwd",
         "gitBranch",
+    const tmuxSession = sidebarSession();
         "lastPrompt",
         (s: EnrichedSession) =>
-          groupBy === "none" ? "" : groupKeyOf(s, groupBy, aliases),
+          groupBy === "none" ? "" : groupKeyOf(s, groupBy, aliases, tmuxSession),
         // A renamed group is still found by the key it was renamed from (the
         // group preview shows it): a tmux session renamed `Office` is still
         // the `work` session to tmux, and to the user.
-        (s: EnrichedSession) => aliasedRawKey(s, groupBy, aliases) ?? "",
+        (s: EnrichedSession) => aliasedRawKey(s, groupBy, aliases, tmuxSession) ?? "",
       ],
       threshold: 0.3,
     });
@@ -1767,6 +1775,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
       string,
       Extract<FlatItem, { type: "session" }>
     >();
+      sidebarSession(),
     const stabilized = rawItems.map((item) => {
       if (item.type !== "session") return item;
       const cacheKey = `${item.groupKey}\0${item.filteredSession.session.id}`;
@@ -1932,7 +1941,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
       state.groupBy === "none"
         ? []
         : state.sessions.map((session) =>
-            groupKeyOf(session, state.groupBy, aliases),
+            groupKeyOf(session, state.groupBy, aliases, sidebarSession()),
           ),
     );
   }
@@ -1940,9 +1949,10 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
   /** Include waiting-only home groups even while their headers are absent. */
   function orderedGroupKeys(): string[] {
     return sortGroups(
-      groupSessions(filteredSessions(), state.groupBy, groupAliases()),
+      groupSessions(filteredSessions(), state.groupBy, groupAliases(), sidebarSession()),
       pinnedGroups(),
-      state.searchQuery.trim().length > 0,
+      searching,
+      options.sidebar && state.groupBy === "window" && !searching ? compareTmuxWindowGroups : undefined,
     ).map((group) => group.key);
   }
 
@@ -1958,6 +1968,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
   /**
    * The header the cursor is on and the raw keys behind it, so a change of
    * names can put the cursor back on whichever group they fold into now.
+      sidebarSession(),
    * Read through `selectedFlatItem`, not `selectedHeaderKey`: with nothing
    * chosen yet the cursor sits on the first row by fallback, and a rename
    * that re-sorts that header must still take the cursor with it. Also
@@ -3833,6 +3844,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
       if (state.groupBy === "none") return;
 
       const groupOrder = orderedGroupKeys();
+        sidebarSession(),
       const idx = groupOrder.indexOf(groupKey);
       const targetIdx = idx + direction;
       if (idx === -1 || targetIdx < 0 || targetIdx >= groupOrder.length) return;

@@ -919,6 +919,40 @@ describe("buildFlatItems with pinnedGroups", () => {
     }
   });
 
+  it("preserves wait order in the sidebar and sorts other windows by index", () => {
+    const make = (
+      id: string,
+      window: number,
+      status: "idle" | "waiting",
+      statusChangedAt: string,
+    ) => toFiltered(mockSession({
+      id,
+      status,
+      statusChangedAt,
+      tmuxTarget: `work:${window}.0`,
+      tmuxLocations: [{
+        target: `linked:${window}.0`,
+        windowIndex: window,
+        sessionName: "linked",
+      }],
+    }));
+    const days = ["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"];
+    const items = buildFlatItems([
+      make("newer", 1, "waiting", days[1]!),
+      make("older", 8, "waiting", days[0]!),
+      make("ten", 10, "idle", days[0]!),
+      make("two", 2, "idle", days[0]!),
+    ], "window", new Set(), false, [], true, 0, {}, "linked");
+    expect(items.filter((item) => item.type === "session").map(
+      (item) => [item.filteredSession.session.id, item.groupKey],
+    )).toEqual([
+      ["older", NEEDS_YOU_GROUP_KEY],
+      ["newer", NEEDS_YOU_GROUP_KEY],
+      ["two", "linked:2"],
+      ["ten", "linked:10"],
+    ]);
+  });
+
   it("sorts a waiting session with no timestamps as oldest", () => {
     const sessions = [
       toFiltered(

@@ -1,3 +1,4 @@
+import { fetchWindowState, fetchSidebarSessionName } from "./utils/tmux-window-state";
 import { ViewStrip } from "./components/ViewStrip";
 import {
   nextView,
@@ -345,6 +346,7 @@ export function App(props: AppProps) {
   // constant, not a reactive accessor.
   const reviewEnabled = !props.sidebar && hunkAtLaunch;
   const store = createTUIStore({
+  const [sidebarTmuxSession, setSidebarTmuxSession] = createSignal<string | null>(null);
     initialPreview: props.initialPreview,
     // Read once: the preview's width-based default is a launch decision.
     initialWidth: appDims().width,
@@ -369,6 +371,7 @@ export function App(props: AppProps) {
     sidebar: props.sidebar,
     lastSpawnAgent: props.lastSpawnAgent,
   });
+    sidebarTmuxSession,
   markStartup("store_created");
   let readSidebarScrollTop: (() => number) | null = null;
   /** Identifies the latest user action. A sidebar click holds its value across
@@ -3766,7 +3769,18 @@ export function App(props: AppProps) {
   // keypresses in the sidebar (the heal for the suppressed-event case, since a
   // keypress means someone is looking at it), and the 30s safety poll inside
   // the primitive (catches an attach/detach that changed no dimension).
-  const visibility = props.sidebar ? createWindowVisibility() : null;
+  const visibility = props.sidebar
+    ? createWindowVisibility({
+        fetch: async () => {
+          const [state, name] = await Promise.all([
+            fetchWindowState(),
+            fetchSidebarSessionName(),
+          ]);
+          setSidebarTmuxSession(name);
+          return state;
+        },
+      })
+    : null;
   const isVisible = (): boolean => visibility?.visible() ?? true;
 
   let sseClient: SSEClient | null = null;
@@ -4165,6 +4179,7 @@ export function App(props: AppProps) {
             )
           : item.groupKey,
       sessionId:
+              sidebarTmuxSession(),
         item.type === "session" ? item.filteredSession.session.id : undefined,
     };
   };
@@ -4877,6 +4892,7 @@ export function App(props: AppProps) {
             onContextMenu={handleRowContextMenu}
             onRowAnchor={(resolve) => (rowAnchor = resolve)}
             scrollSync={store.scrollSync()}
+            sidebarTmuxSession={sidebarTmuxSession()}
             onScrollMoved={
               props.sidebar
                 ? (top) => store.actions.setLocalScrollTop(top)

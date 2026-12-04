@@ -1,4 +1,4 @@
-import type { AttentionType, EnrichedSession } from "../../types";
+import type { AttentionType, EnrichedSession, TmuxLocation } from "../../types";
 import { getEffectiveStatus } from "../../daemon/status-machine";
 import { shortenCwd, sliceToWidth } from "./format";
 export type { GroupBy } from "../../lib/preferences";
@@ -283,7 +283,25 @@ function panelessGroupKey(session: EnrichedSession): string | null {
  * alias fold is a compile error rather than a group that silently splits or
  * un-collapses after a rename.
  */
-function rawGroupKey(session: EnrichedSession, groupBy: GroupBy): string {
+export function sidebarWindowLocation(
+  session: EnrichedSession,
+  sidebarSession?: string | null,
+): TmuxLocation | null {
+  const local = session.tmuxLocations?.find(
+    (location) => location.sessionName === sidebarSession,
+  );
+  if (local) return local;
+  const target = session.tmuxTarget;
+  const matched = /^([^:]+):(\d+)\.\d+$/.exec(target ?? "");
+  if (!target || !matched) return null;
+  return { sessionName: matched[1]!, windowIndex: session.tmuxWindowIndex ?? Number(matched[2]), target };
+}
+
+function rawGroupKey(
+  session: EnrichedSession,
+  groupBy: GroupBy,
+  sidebarSession?: string | null,
+): string {
   // Paneless rows co-locate by cwd under project/cwd grouping (matching real
   // sessions in the same directory); under session/window grouping they have
   // no target, so `panelessGroupKey` gives them a deliberate group.
@@ -295,14 +313,14 @@ function rawGroupKey(session: EnrichedSession, groupBy: GroupBy): string {
     case "session": {
       const paneless = panelessGroupKey(session);
       if (paneless) return paneless;
-      const target = session.tmuxTarget || "";
+      const target = sidebarWindowLocation(session, sidebarSession)?.target ?? session.tmuxTarget ?? "";
       const colonIdx = target.indexOf(":");
       return colonIdx > 0 ? target.slice(0, colonIdx) : target || "(no tmux)";
     }
     case "window": {
       const paneless = panelessGroupKey(session);
       if (paneless) return paneless;
-      const target = session.tmuxTarget || "";
+      const target = sidebarWindowLocation(session, sidebarSession)?.target ?? session.tmuxTarget ?? "";
       const dotIdx = target.lastIndexOf(".");
       return dotIdx > 0 ? target.slice(0, dotIdx) : target || "(no tmux)";
     }
@@ -321,8 +339,9 @@ export function groupKeyOf(
   session: EnrichedSession,
   groupBy: GroupBy,
   aliases: GroupAliases,
+  sidebarSession?: string | null,
 ): string {
-  const raw = rawGroupKey(session, groupBy);
+  const raw = rawGroupKey(session, groupBy, sidebarSession);
   if (groupBy === "none") return raw;
   return resolveAlias(raw, aliases[groupBy]);
 }
@@ -336,9 +355,10 @@ export function aliasedRawKey(
   session: EnrichedSession,
   groupBy: GroupBy,
   aliases: GroupAliases,
+  sidebarSession?: string | null,
 ): string | null {
   if (groupBy === "none") return null;
-  const raw = rawGroupKey(session, groupBy);
+  const raw = rawGroupKey(session, groupBy, sidebarSession);
   return resolveAlias(raw, aliases[groupBy]) === raw ? null : raw;
 }
 
@@ -411,6 +431,7 @@ export function groupSessions(
   filtered: FilteredSession[],
   groupBy: GroupBy,
   aliases: GroupAliases,
+  sidebarSession?: string | null,
 ): AliasedGroupEntry[] {
   const map = groupBy === "none" ? undefined : aliases[groupBy];
   const groups = new Map<
@@ -418,7 +439,7 @@ export function groupSessions(
     { members: FilteredSession[]; raw: Set<string> }
   >();
   for (const fs of filtered) {
-    const raw = rawGroupKey(fs.session, groupBy);
+    const raw = rawGroupKey(fs.session, groupBy, sidebarSession);
     const key = resolveAlias(raw, map);
     let group = groups.get(key);
     if (!group) groups.set(key, (group = { members: [], raw: new Set() }));
@@ -465,6 +486,7 @@ export function sortGroups<T extends GroupEntry>(
   groups: T[],
   pinnedGroups: string[],
   byScore = false,
+  compareUnpinned: (a: T, b: T) => number = (a, b) => a.key.localeCompare(b.key),
 ): T[] {
   const pinnedSet = new Set(pinnedGroups);
   const pinned: T[] = [];
@@ -484,7 +506,7 @@ export function sortGroups<T extends GroupEntry>(
   );
 
   // Unpinned: alphabetical (stable order unaffected by session status changes)
-  unpinned.sort((a, b) => a.key.localeCompare(b.key));
+  unpinned.sort(compareUnpinned);
 
   const ordered = [...pinned, ...unpinned];
   if (byScore) {
@@ -493,6 +515,38 @@ export function sortGroups<T extends GroupEntry>(
     ordered.sort((a, b) => best(b) - best(a));
   }
   return ordered;
+}
+
+export function compareTmuxWindowGroups(a: GroupEntry, b: GroupEntry): number {
+  return a.key.localeCompare(b.key, undefined, { numeric: true });
+}
+
+function sortWindowsWithinSessions(
+  rows: FilteredSession[],
+  sidebarSession?: string | null,
+): void {
+  const sessions = new Map<
+    string,
+    { positions: number[]; windows: { row: FilteredSession; index: number }[] }
+  >();
+  for (const [position, row] of rows.entries()) {
+    const location = sidebarWindowLocation(row.session, sidebarSession);
+    if (!location) continue;
+    const name = location.sessionName;
+    let session = sessions.get(name);
+    if (!session) {
+      session = { positions: [], windows: [] };
+      sessions.set(name, session);
+    }
+    session.positions.push(position);
+    session.windows.push({ row, index: location.windowIndex });
+  }
+  for (const { positions, windows } of sessions.values()) {
+    windows.sort((a, b) => a.index - b.index);
+    for (const [i, position] of positions.entries()) {
+      rows[position] = windows[i]!.row;
+    }
+  }
 }
 
 /**
@@ -513,6 +567,7 @@ export function buildFlatItems(
   attentionBand = true,
   hiddenWaiting = 0,
   aliases: GroupAliases = {},
+  sidebarSession?: string | null,
 ): FlatItem[] {
   const waitingStartedAt = (fs: FilteredSession): number => {
     const parsed = Date.parse(
@@ -526,6 +581,7 @@ export function buildFlatItems(
     .filter(inBand)
     .sort((a, b) => waitingStartedAt(a) - waitingStartedAt(b));
   const rest = filtered.filter((fs) => !inBand(fs));
+  const sortWindows = sidebarSession !== undefined && !isSearching;
   const items: FlatItem[] = [];
   const hidden = attentionBand ? hiddenWaiting : 0;
   if (waiting.length || hidden) {
@@ -546,6 +602,7 @@ export function buildFlatItems(
       });
   }
   if (groupBy === "none") {
+    if (sortWindows) sortWindowsWithinSessions(rest, sidebarSession);
     if ((waiting.length || hidden) && rest.length) {
       items.push({
         type: "header",
@@ -568,11 +625,13 @@ export function buildFlatItems(
     ];
   }
   const sorted = sortGroups(
-    groupSessions(rest, groupBy, aliases),
+    groupSessions(rest, groupBy, aliases, sidebarSession),
     pinnedGroups,
     isSearching,
+    sortWindows && groupBy === "window" ? compareTmuxWindowGroups : undefined,
   );
   for (const { key, members, rawKeys } of sorted) {
+    if (sortWindows) sortWindowsWithinSessions(members, sidebarSession);
     const isCollapsed = !isSearching && collapsed.has(key);
     const root =
       members[0]?.session.mainRepoRoot ?? members[0]?.session.worktreeRoot;
@@ -586,6 +645,7 @@ export function buildFlatItems(
         ? root
         : undefined;
     const tmuxName = (fs: FilteredSession) =>
+      sidebarWindowLocation(fs.session, sidebarSession)?.sessionName ??
       fs.session.tmuxTarget?.split(":")[0];
     const firstTmux = tmuxName(members[0]!);
     const sharedTmuxSession =

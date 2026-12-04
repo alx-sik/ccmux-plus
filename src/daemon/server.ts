@@ -625,11 +625,21 @@ function paneSummaryOf(
   session: Session,
   paneInfo: TmuxPane | null | undefined,
 ): string | null {
+  if (paneInfo?.displayName) return paneInfo.displayName;
   return summaryFromPaneTitle(
     session.agentType,
     paneInfo?.paneTitle ?? null,
     paneInfo?.currentPath ?? session.cwd,
   );
+}
+
+function paneEnrichmentKey(
+  summary: string | null,
+  target: string | null | undefined,
+  index: number | null | undefined,
+  locations: TmuxPane["locations"],
+): string {
+  return JSON.stringify([summary, target ?? null, index ?? null, locations ?? null]);
 }
 
 /**
@@ -661,7 +671,7 @@ export class DaemonServer {
    * one new client, and recording off it would suppress the broadcast the
    * other clients still need.
    */
-  private lastPaneSummary = new Map<string, string | null>();
+  private lastPaneEnrichment = new Map<string, string>();
   /** Rotating start index for `sweepBranchPRs`, see its docstring. */
   private sweepOffset = 0;
   private gitInfoCache = new Map<string, GitInfoCacheEntry>();
@@ -966,7 +976,10 @@ export class DaemonServer {
       // Recorded off the enriched value rather than through
       // `recordBroadcast`: the send is conditional, and a session this loop
       // skips must keep whatever the last real broadcast told the clients.
-      this.lastPaneSummary.set(session.id, enriched.summary);
+      this.lastPaneEnrichment.set(
+        session.id,
+        paneEnrichmentKey(enriched.summary, enriched.tmuxTarget, enriched.tmuxWindowIndex, enriched.tmuxLocations),
+      );
       this.broadcastEvent({
         type: "session_updated",
         timestamp,
@@ -1173,6 +1186,8 @@ export class DaemonServer {
     return {
       ...session,
       tmuxTarget,
+      tmuxWindowIndex: paneInfo?.windowIndex ?? null,
+      tmuxLocations: paneInfo?.locations,
       paneCwd,
       paneTitle: paneInfo?.paneTitle ?? null,
       summary: paneSummaryOf(session, paneInfo),
@@ -1243,18 +1258,15 @@ export class DaemonServer {
    * at the end of the very same scan, and recording after that await would
    * record a summary read from a later tick's pane cache. Recording before it
    * lands the value the enrich itself will ship, since both read the pane
-   * cache in this tick. See `lastPaneSummary` for the invariant and for how
+   * cache in this tick. See `lastPaneEnrichment` for the invariant and for how
    * the other two writers meet it.
    */
   private recordBroadcast(session: Session): void {
     const paneCache = this.getPaneCache();
-    this.lastPaneSummary.set(
-      session.id,
-      paneSummaryOf(
-        session,
-        session.tmuxPane ? paneCache.get(session.tmuxPane) : null,
-      ),
-    );
+    const pane = session.tmuxPane ? paneCache.get(session.tmuxPane) : null;
+    this.lastPaneEnrichment.set(session.id, paneEnrichmentKey(
+      paneSummaryOf(session, pane), pane?.target, pane?.windowIndex, pane?.locations,
+    ));
   }
 
   /**
@@ -1292,14 +1304,13 @@ export class DaemonServer {
     const paneCache = this.getPaneCache();
     for (const session of this.sessionManager.getSessions()) {
       if (!this.visibleSessions.has(session.id)) continue;
-      const summary = paneSummaryOf(
-        session,
-        session.tmuxPane ? paneCache.get(session.tmuxPane) : null,
+      const pane = session.tmuxPane ? paneCache.get(session.tmuxPane) : null;
+      const key = paneEnrichmentKey(
+        paneSummaryOf(session, pane), pane?.target, pane?.windowIndex, pane?.locations,
       );
-      const had = this.lastPaneSummary.has(session.id);
-      const previous = this.lastPaneSummary.get(session.id) ?? null;
-      this.lastPaneSummary.set(session.id, summary);
-      if (had && previous !== summary) {
+      const previous = this.lastPaneEnrichment.get(session.id);
+      this.lastPaneEnrichment.set(session.id, key);
+      if (previous !== undefined && previous !== key) {
         void this.rebroadcastSession(session.id);
       }
     }
@@ -4407,7 +4418,7 @@ export class DaemonServer {
         if (!isVisibleNow && wasVisible) {
           // Pane lost — demote from visible
           this.visibleSessions.delete(session.id);
-          this.lastPaneSummary.delete(session.id);
+          this.lastPaneEnrichment.delete(session.id);
           return {
             type: "session_removed",
             timestamp,
@@ -4422,7 +4433,7 @@ export class DaemonServer {
         const sessionId = event.sessionId!;
         if (this.visibleSessions.has(sessionId)) {
           this.visibleSessions.delete(sessionId);
-          this.lastPaneSummary.delete(sessionId);
+          this.lastPaneEnrichment.delete(sessionId);
           return {
             type: "session_removed",
             timestamp,

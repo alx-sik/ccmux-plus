@@ -110,7 +110,7 @@ type ServerInternals = {
   visibleSessions: Set<string>;
   /** Exposed so a test can read what was last put on the wire for a session,
    *  which is the invariant the three writers of this map all keep. */
-  lastPaneSummary: Map<string, string | null>;
+  lastPaneEnrichment: Map<string, string>;
   lastSidebarState: {
     selectedSessionId: string | null;
     selectedHeaderKey: string | null;
@@ -851,7 +851,7 @@ describe("DaemonServer", () => {
       // the assertions see is about this handler alone.
       await Bun.sleep(50);
       events.length = 0;
-      internals.lastPaneSummary.delete("match");
+      internals.lastPaneEnrichment.delete("match");
 
       // The removal lands inside the await, exactly where the pre-await
       // visibility check cannot see it.
@@ -873,7 +873,7 @@ describe("DaemonServer", () => {
       // for it either: the sync iterates visible sessions only, so nothing
       // would ever reap it.
       expect(events).toEqual([]);
-      expect(internals.lastPaneSummary.has("match")).toBe(false);
+      expect(internals.lastPaneEnrichment.has("match")).toBe(false);
       spy.mockRestore();
     });
   });
@@ -10363,7 +10363,7 @@ describe("syncPaneSummaries", () => {
         }),
       );
     };
-    return { server, events, setTitle, manager, internals };
+    return { server, events, setTitle, manager, internals, cache };
   }
 
   const drain = () => new Promise((r) => setTimeout(r, 50));
@@ -10402,6 +10402,33 @@ describe("syncPaneSummaries", () => {
 
     expect(events).toHaveLength(1);
     expect(events[0].type).toBe("session_updated");
+  });
+
+  it("broadcasts linked window renumbering and preserves a manual title's case", async () => {
+    const { server, events, cache } = await setup("✳ Draft title");
+    const pane = cache.get("%1")!;
+    cache.set("%1", {
+      ...pane,
+      displayName: "Fix OAuth",
+      locations: [{ target: "linked:3.0", sessionName: "linked", windowIndex: 3 }],
+    });
+    server.syncPaneSummaries();
+
+    cache.set("%1", {
+      ...cache.get("%1")!,
+      locations: [{ target: "linked:2.0", sessionName: "linked", windowIndex: 2 }],
+    });
+    server.syncPaneSummaries();
+    server.syncPaneSummaries();
+    await settle(events, 1);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      type: "session_updated",
+      session: {
+        summary: "Fix OAuth",
+        tmuxLocations: [{ target: "linked:2.0", sessionName: "linked", windowIndex: 2 }],
+      },
+    });
   });
 
   it("broadcasts once when the status and the title change together", async () => {
@@ -10551,7 +10578,7 @@ describe("syncPaneSummaries", () => {
     // Skipping the bookkeeping is the point, not a compromise: the recorded
     // value still says "✳ One", so the next sync that HAS someone to tell
     // ships the whole accumulated change in one broadcast.
-    expect(internals.lastPaneSummary.get("claude_pane1")).toBe("One");
+    expect(internals.lastPaneEnrichment.get("claude_pane1")).toContain('"One"');
 
     internals.sseClients.set("client-0", {
       id: "client-0",
@@ -10560,6 +10587,6 @@ describe("syncPaneSummaries", () => {
     server.syncPaneSummaries();
     await settle(events, 1);
     expect(events).toHaveLength(1);
-    expect(internals.lastPaneSummary.get("claude_pane1")).toBe("Three");
+    expect(internals.lastPaneEnrichment.get("claude_pane1")).toContain('"Three"');
   });
 });

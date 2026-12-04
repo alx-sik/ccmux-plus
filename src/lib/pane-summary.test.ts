@@ -71,6 +71,33 @@ describe("summaryFromPaneTitle", () => {
       expect(codex("Resolve Git conflicts, suggest Ops | probe-codex-x7")).toBe(
         "Resolve Git conflicts, suggest Ops",
       );
+      expect(codex("Исправить Номер Окна На 6 | probe-codex-x7")).toBe(
+        "Исправить Номер Окна На 6",
+      );
+    });
+
+    it("takes the thread name before optional branch and limit fields", () => {
+      expect(codex("Fix metrics | sample-project | dev | Context 81% left | weekly 85% left | 3.44M used")).toBe("Fix metrics");
+      expect(codex("⠙ Fix metrics | sample-project | dev | Context 81% left | weekly 85% left | 3.44M used")).toBe("Fix metrics");
+      expect(codex("[ ! ] Action Required | Fix metrics | sample-project | dev | Context 81% left | weekly 85% left | 3.44M used")).toBe("Fix metrics");
+      expect(codex("⠙ [ ! ] Action Required | Fix metrics | sample-project | weekly 85% left")).toBe("Fix metrics");
+      expect(codex("[ . ] Action Required | Fix metrics | sample-project | Context 81% left")).toBe("Fix metrics");
+      expect(codex("● ⠋ Fix metrics ⠙ | sample-project | weekly 85% left")).toBe("Fix metrics");
+      expect(codex("Fix metrics | sample-project | 3K used")).toBe("Fix metrics");
+      expect(codex("Fix metrics | sample-project | feature/fix | 5h 75% left")).toBe("Fix metrics");
+      expect(codex("Fix metrics | probe-codex-x7 | main")).toBe("Fix metrics");
+      expect(codex("[ ! ] Action Required | Fix metrics | probe-codex-x7 | feature/fix")).toBe("Fix metrics");
+    });
+
+    it("does not use a project-only legacy title as a thread name", () => {
+      expect(summaryFromPaneTitle("codex", "sample-project | dev | Context 81% left | weekly 85% left", "/tmp/sample-project", HOST)).toBeNull();
+      expect(codex("probe-codex-x7 | probe-codex-x7 | main")).toBeNull();
+    });
+
+    it("rejects unfamiliar limit fields", () => {
+      expect(codex("Fix metrics | sample-project | dev | unknown 85% left")).toBeNull();
+      expect(codex("Fix metrics | sample-project | dev | Context 81% left | unknown 85% left")).toBeNull();
+      expect(codex("Fix metrics | sample-project | dev | weekly 85% left | unknown 85% left")).toBeNull();
     });
 
     it("takes the thread name after the spinner shown while working", () => {

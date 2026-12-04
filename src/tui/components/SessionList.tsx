@@ -72,6 +72,7 @@ interface SessionListProps {
   dimmed?: boolean;
   ageFadeAfter?: number;
   sidebar?: boolean;
+  sidebarTmuxSession?: string | null;
   /**
    * Draw the column-header line above the rows. The list still withholds it
    * on a terminal below the `md` breakpoint, and when the resolved layout
@@ -607,6 +608,7 @@ export const SessionList: Component<SessionListProps> = (props) => {
         promptBlock={promptBlock(item.filteredSession.session)}
         dimmed={props.dimmed}
         sidebar={props.sidebar}
+        sidebarTmuxSession={props.sidebarTmuxSession}
         needsYou={item.groupKey === NEEDS_YOU_GROUP_KEY}
         sharedTmuxSession={item.sharedTmuxSession}
         ageFadeAfter={props.ageFadeAfter}
