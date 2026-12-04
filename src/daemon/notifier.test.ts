@@ -184,6 +184,28 @@ describe("decideNotification", () => {
 });
 
 describe("Notifier", () => {
+  it("suppresses a finish while native Claude activity is still confirmed", async () => {
+    const h = createHarness();
+    const notifier = new Notifier(h.deps);
+    notifier.start();
+    h.advanceTime(PAST_GRACE_WINDOW);
+    const session = h.sessionManager.createPaneTrackedSession({
+      agentType: "claude",
+      paneId: "%1",
+      cwd: "/tmp/myapp",
+      pid: 1,
+    });
+    h.sessionManager.setTransientBusySource((candidate) => candidate.id === session.id);
+    h.sessionManager.setLogPath(session.id, "/tmp/myapp/log.jsonl");
+    h.sessionManager.updateSession(session.id, { status: "working" });
+    await tick();
+    h.sessionManager.updateSession(session.id, { status: "idle" });
+    await flush();
+    expect(h.scheduled).toHaveLength(1);
+    await h.fireScheduled();
+    expect(h.delivered).toHaveLength(0);
+  });
+
   it("waiting delivers immediately with no timer armed", async () => {
     const h = createHarness();
     const notifier = new Notifier(h.deps);

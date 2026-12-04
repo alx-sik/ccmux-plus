@@ -639,8 +639,9 @@ function paneEnrichmentKey(
   target: string | null | undefined,
   index: number | null | undefined,
   locations: TmuxPane["locations"],
+  status: Session["status"],
 ): string {
-  return JSON.stringify([summary, target ?? null, index ?? null, locations ?? null]);
+  return JSON.stringify([summary, target ?? null, index ?? null, locations ?? null, status]);
 }
 
 /**
@@ -833,6 +834,7 @@ export class DaemonServer {
    * two prompts back to back and each caller was told it delivered.
    */
   private handoffDeliveryChain = new Map<string, Promise<void>>();
+  private nativeBusyHandoffs = new Set<string>();
 
   constructor(
     sessionManager: SessionManager,
@@ -859,6 +861,7 @@ export class DaemonServer {
 
     this.handoffQueue = new HandoffQueue({
       onExpire: (record) => {
+        this.nativeBusyHandoffs.delete(record.toSessionId);
         console.log(
           `handoff: queued handoff from ${record.fromSessionId} to ${record.toSessionId} expired undelivered`,
         );
@@ -979,7 +982,13 @@ export class DaemonServer {
       // skips must keep whatever the last real broadcast told the clients.
       this.lastPaneEnrichment.set(
         session.id,
-        paneEnrichmentKey(enriched.summary, enriched.tmuxTarget, enriched.tmuxWindowIndex, enriched.tmuxLocations),
+        paneEnrichmentKey(
+          enriched.summary,
+          enriched.tmuxTarget,
+          enriched.tmuxWindowIndex,
+          enriched.tmuxLocations,
+          enriched.status,
+        ),
       );
       this.broadcastEvent({
         type: "session_updated",
@@ -1186,6 +1195,7 @@ export class DaemonServer {
 
     return {
       ...session,
+      status: this.sessionManager.getStatus(session),
       tmuxTarget,
       tmuxWindowIndex: paneInfo?.windowIndex ?? null,
       tmuxLocations: paneInfo?.locations,
@@ -1267,6 +1277,7 @@ export class DaemonServer {
     const pane = session.tmuxPane ? paneCache.get(session.tmuxPane) : null;
     this.lastPaneEnrichment.set(session.id, paneEnrichmentKey(
       paneSummaryOf(session, pane), pane?.target, pane?.windowIndex, pane?.locations,
+      this.sessionManager.getStatus(session),
     ));
   }
 
@@ -1301,6 +1312,9 @@ export class DaemonServer {
    * bounded at one event per session and self-correcting from there.
    */
   syncPaneSummaries(): void {
+    for (const id of this.nativeBusyHandoffs) {
+      void this.deliverQueuedHandoff(id);
+    }
     if (this.sseClients.size === 0) return;
     const paneCache = this.getPaneCache();
     for (const session of this.sessionManager.getSessions()) {
@@ -1308,6 +1322,7 @@ export class DaemonServer {
       const pane = session.tmuxPane ? paneCache.get(session.tmuxPane) : null;
       const key = paneEnrichmentKey(
         paneSummaryOf(session, pane), pane?.target, pane?.windowIndex, pane?.locations,
+        this.sessionManager.getStatus(session),
       );
       const previous = this.lastPaneEnrichment.get(session.id);
       this.lastPaneEnrichment.set(session.id, key);
@@ -3800,7 +3815,8 @@ export class DaemonServer {
       );
     }
 
-    if (target.status === "waiting") {
+    const targetStatus = this.sessionManager.getStatus(target);
+    if (targetStatus === "waiting") {
       return Response.json(
         {
           error:
@@ -3815,7 +3831,7 @@ export class DaemonServer {
     }
 
     const queueArgs = { source, target, text, truncated, from, to, headers };
-    if (target.status === "working") {
+    if (targetStatus === "working") {
       return this.queueHandoff(queueArgs);
     }
 
@@ -3898,7 +3914,11 @@ export class DaemonServer {
     // The live status, not the snapshot this handoff was resolved against:
     // the caller can reach here from the idle path too, when the target
     // turned over mid-request.
-    const status = this.sessionManager.getSession(target.id)?.status ?? "busy";
+    const liveTarget = this.sessionManager.getSession(target.id);
+    const status = liveTarget ? this.sessionManager.getStatus(liveTarget) : "busy";
+    if (liveTarget?.status === "idle" && status === "working") {
+      this.nativeBusyHandoffs.add(target.id);
+    }
     console.log(
       `handoff: queued ${source.id} -> ${target.id} (target is ${status})` +
         (replaced
@@ -4015,20 +4035,44 @@ export class DaemonServer {
         error: `Session ${target.id} has no tmux pane to deliver into`,
       };
     }
-    if (target.status !== "idle") {
-      return {
-        ok: false,
+    const pane = target.tmuxPane;
+    const pid = target.pid;
+    const nativeSessionId = target.nativeSessionId;
+    const readBlock = () => {
+      const current = this.sessionManager.getSession(target.id);
+      if (!current || current.tmuxPane !== pane || current.pid !== pid ||
+          current.nativeSessionId !== nativeSessionId) {
+        return {
+          ok: false as const,
+          code: 409,
+          reason: "target-changed",
+          error: `Session ${target.id} moved during handoff delivery`,
+        };
+      }
+      if (isAmbiguousWait(current)) {
+        return {
+          ok: false as const,
+          code: 409,
+          reason: "ambiguous-wait",
+          error: AMBIGUOUS_WAIT_ERROR,
+        };
+      }
+      const status = this.sessionManager.getStatus(current);
+      return status === "idle" ? null : {
+        ok: false as const,
         code: 409,
-        reason: target.status === "waiting" ? "target-waiting" : "target-busy",
-        error: `Session ${target.id} is ${target.status}; a handoff is only ever delivered into an idle composer`,
+        reason: status === "waiting" ? "target-waiting" : "target-busy",
+        error: `Session ${target.id} is ${status}; a handoff is only ever delivered into an idle composer`,
       };
-    }
+    };
+    const initialBlock = readBlock();
+    if (initialBlock) return initialBlock;
 
     // Fail CLOSED: the reconciler keeps a dead agent's session idle with its
     // pane still bound, so a handoff pasted after the agent exited would run
     // a peer's prose as shell commands.
     const { live, foreground } = await checkForegroundLiveness(
-      target.tmuxPane,
+      pane,
       this.paneSendDeps.getPaneCommand ?? getPaneCurrentCommand,
     );
     if (!live) {
@@ -4046,15 +4090,8 @@ export class DaemonServer {
     // while we asked, and pasting into a composer mid-turn is the one thing
     // the whole guard stack exists to prevent. `target-busy` is what the
     // caller turns into a queue.
-    const current = this.sessionManager.getSession(target.id) ?? target;
-    if (current.status !== "idle") {
-      return {
-        ok: false,
-        code: 409,
-        reason: current.status === "waiting" ? "target-waiting" : "target-busy",
-        error: `Session ${target.id} is ${current.status}; a handoff is only ever delivered into an idle composer`,
-      };
-    }
+    const liveBlock = readBlock();
+    if (liveBlock) return liveBlock;
 
     // Run on the FINAL composed text. The header makes a leading `/` or `!`
     // impossible, so the defuse below is provably a no-op today — but the
@@ -4107,14 +4144,14 @@ export class DaemonServer {
       const capture = this.paneSendDeps.capturePane ?? capturePane;
       let paneText: string;
       try {
-        paneText = await capture(target.tmuxPane, 50);
+        paneText = await capture(pane, 50);
       } catch {
         paneText = "";
       }
-      if (
-        paneText &&
-        !showsIdleClaudeComposer(paneText, agentDef.readyPattern)
-      ) {
+      const readyBlock = readBlock();
+      if (readyBlock) return readyBlock;
+      if ((paneText || this.nativeBusyHandoffs.has(target.id)) &&
+          !showsIdleClaudeComposer(paneText, agentDef.readyPattern)) {
         return {
           ok: false,
           code: 409,
@@ -4125,7 +4162,7 @@ export class DaemonServer {
     }
 
     const sent = await this.paneSendDeps.sendPromptToPane(
-      target.tmuxPane,
+      pane,
       defuseLeadingTrigger(text),
       true,
     );
@@ -4146,7 +4183,10 @@ export class DaemonServer {
    */
   private async onSessionChangeForHandoff(event: SessionEvent): Promise<void> {
     if (event.type === "removed") {
-      if (event.sessionId) this.handoffQueue.drop(event.sessionId);
+      if (event.sessionId) {
+        this.nativeBusyHandoffs.delete(event.sessionId);
+        this.handoffQueue.drop(event.sessionId);
+      }
       return;
     }
     const session = event.session;
@@ -4155,6 +4195,10 @@ export class DaemonServer {
     // and the queued handoff is still owed a delivery when it comes out.
     if (!session || session.status !== "idle") return;
     if (!this.handoffQueue.peek(session.id)) return;
+    if (this.sessionManager.getStatus(session) === "working") {
+      this.nativeBusyHandoffs.add(session.id);
+      return;
+    }
     await this.deliverQueuedHandoff(session.id);
   }
 
@@ -4179,7 +4223,7 @@ export class DaemonServer {
    */
   private async deliverQueuedHandoff(sessionId: string): Promise<void> {
     const session = this.sessionManager.getSession(sessionId);
-    if (!session || session.status !== "idle") return;
+    if (!session || this.sessionManager.getStatus(session) !== "idle") return;
     const record = this.handoffQueue.take(sessionId);
     if (!record) return;
 
@@ -4187,6 +4231,7 @@ export class DaemonServer {
       this.deliverHandoff(session, record.text),
     );
     if (result.ok) {
+      if (!this.handoffQueue.peek(sessionId)) this.nativeBusyHandoffs.delete(sessionId);
       console.log(
         `handoff: delivered queued handoff ${record.fromSessionId} -> ${sessionId} on idle`,
       );
@@ -4199,6 +4244,9 @@ export class DaemonServer {
       const requeued =
         attempts < MAX_HANDOFF_ATTEMPTS &&
         this.handoffQueue.requeue({ ...record, attempts });
+      if (!requeued && !this.handoffQueue.peek(sessionId)) {
+        this.nativeBusyHandoffs.delete(sessionId);
+      }
       console.log(
         requeued
           ? `handoff: re-queued ${record.fromSessionId} -> ${sessionId} after a transient failure ` +
@@ -4207,6 +4255,7 @@ export class DaemonServer {
               `after ${attempts} attempt(s): ${result.error}`,
       );
     } else {
+      if (!this.handoffQueue.peek(sessionId)) this.nativeBusyHandoffs.delete(sessionId);
       console.log(
         `handoff: dropped queued handoff ${record.fromSessionId} -> ${sessionId}: ${result.error}`,
       );

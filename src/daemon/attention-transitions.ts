@@ -113,7 +113,10 @@ export class AttentionTransitions {
       // one's unread mark.
       this.deps.tracker.clearRead(session.id);
       this.deps.sessionManager.setAttentionState(session.id, null);
-    } else if (edge === "finished") {
+    } else if (
+      edge === "finished" &&
+      this.deps.sessionManager.getStatus(session) === "idle"
+    ) {
       void this.resolveFinish(session.id, revision).catch((error) => {
         console.debug("AttentionTransitions: finish resolve failed", error);
       });
@@ -141,7 +144,7 @@ export class AttentionTransitions {
     const session = sessionManager.getSession(sessionId);
     if (
       !session ||
-      session.status !== "idle" ||
+      sessionManager.getStatus(session) !== "idle" ||
       sessionManager.getStatusRevision(sessionId) !== statusRevision ||
       sessionManager.getAttentionRevision(sessionId) !== attentionRevision
     ) {

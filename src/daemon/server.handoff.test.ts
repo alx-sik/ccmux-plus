@@ -150,6 +150,7 @@ function createServer(paneCache: Map<string, TmuxPane> = new Map()) {
   );
   return {
     manager,
+    server,
     sendPromptToPane,
     getPaneCommand,
     capturePane,
@@ -829,6 +830,60 @@ describe("POST /handoff — the pane-evidence gate", () => {
 });
 
 describe("POST /handoff — queue on busy", () => {
+  it("shows transient Claude busy, queues through capture failure and sends when ready", async () => {
+    const { manager, server, internals, sendPromptToPane, capturePane } = createServer();
+    pair(manager);
+    let active = true;
+    manager.setTransientBusySource((session) => active && session.id === "dst");
+    const tracked = manager.getSession("dst")!;
+    const changes = mock(() => {});
+    manager.on("change", changes);
+    capturePane.mockResolvedValue("");
+
+    expect((await internals.enrichSession(tracked)).status).toBe("working");
+    const response = await post(internals, { from: "src", to: "dst" });
+    expect(await response.json()).toMatchObject({ status: "queued" });
+    expect(capturePane).not.toHaveBeenCalled();
+    expect(sendPromptToPane).not.toHaveBeenCalled();
+
+    active = false;
+    server.syncPaneSummaries();
+    await Bun.sleep(20);
+    expect((await internals.enrichSession(tracked)).status).toBe("idle");
+    expect(tracked).toMatchObject({ status: "idle", attentionState: null });
+    expect(changes).not.toHaveBeenCalled();
+    expect(sendPromptToPane).not.toHaveBeenCalled();
+    expect(internals.handoffQueue.peek("dst")).not.toBeNull();
+
+    capturePane.mockResolvedValue(IDLE_COMPOSER);
+    server.syncPaneSummaries();
+    await Bun.sleep(20);
+    expect(sendPromptToPane).toHaveBeenCalledTimes(1);
+    expect(internals.handoffQueue.peek("dst")).toBeNull();
+  });
+
+  it("rechecks Claude busy after pane capture and gives a real wait precedence", async () => {
+    const { manager, internals, sendPromptToPane, capturePane } = createServer();
+    pair(manager);
+    let active = false;
+    manager.setTransientBusySource((session) => active && session.id === "dst");
+    capturePane.mockImplementationOnce(async () => {
+      active = true;
+      return "";
+    });
+
+    const response = await post(internals, { from: "src", to: "dst" });
+    expect(await response.json()).toMatchObject({ status: "queued" });
+    expect(sendPromptToPane).not.toHaveBeenCalled();
+
+    manager.updateSession("dst", { status: "waiting", attentionType: "permission" });
+    const tracked = manager.getSession("dst")!;
+    expect((await internals.enrichSession(tracked)).status).toBe("waiting");
+    const second = await post(internals, { from: "src", to: "dst" });
+    expect(await second.json()).toMatchObject({ reason: "target-waiting" });
+    expect(sendPromptToPane).not.toHaveBeenCalled();
+  });
+
   it("queues for a working target and surfaces it as pendingHandoff", async () => {
     const { manager, internals, sendPromptToPane } = createServer();
     pair(manager);

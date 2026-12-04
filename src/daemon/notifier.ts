@@ -460,7 +460,7 @@ export class Notifier {
     const session = this.deps.sessionManager.getSession(sessionId);
     if (
       !session ||
-      session.status !== armedStatus ||
+      this.deps.sessionManager.getStatus(session) !== armedStatus ||
       session.statusChangedAt !== armedStatusChangedAt
     ) {
       return;
@@ -618,13 +618,21 @@ export class Notifier {
       const lastFired = this.cooldowns.get(cooldownKey);
       if (lastFired !== undefined && now - lastFired < COOLDOWN_MS) return;
 
-      // Stamped BEFORE awaiting delivery, not after: two concurrent fires
-      // for the same session+kind could otherwise both pass the check
-      // above while the first delivery is still in flight. A failed
-      // delivery leaving a 60s stamp behind is an acceptable trade —
-      // delivery failures are swallowed below regardless.
-      this.cooldowns.set(cooldownKey, now);
       const payload = await this.buildPayload(session, kind, cfg);
+      if (kind === "finished") {
+        const manager = this.deps.sessionManager;
+        const live = manager.getSession(session.id);
+        if (
+          !live ||
+          manager.getStatus(live) !== "idle" ||
+          live.statusChangedAt !== armedStatusChangedAt
+        ) return;
+      }
+
+      const deliveryTime = this.now();
+      const latest = this.cooldowns.get(cooldownKey);
+      if (latest !== undefined && deliveryTime - latest < COOLDOWN_MS) return;
+      this.cooldowns.set(cooldownKey, deliveryTime);
       await this.deps.deliver(payload);
       if (kind === "waiting") {
         // The wait can resolve while delivery is in flight. handleChange
