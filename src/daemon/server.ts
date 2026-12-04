@@ -656,23 +656,6 @@ export class DaemonServer {
   private getPaneCache: PaneCacheGetter;
   private getAgentByType: AgentLookup;
   private visibleSessions = new Set<string>();
-  /**
-   * Last NORMALIZED pane-title summary broadcast for each visible session, so
-   * `syncPaneSummaries` can tell a real change from the churn around it.
-   * Keyed by session id, cleared wherever `visibleSessions` is.
-   *
-   * The one invariant: the value recorded here equals what was last put ON
-   * THE WIRE for that session. Three writers keep it, each satisfying that
-   * differently. `recordBroadcast` runs before the enrich on the session-event
-   * arms and in `rebroadcastSession`, reading the same pane cache the enrich
-   * will. `onBranchPRsChanged` records after its await, straight off
-   * `enriched.summary`, because its send is conditional. `syncPaneSummaries`
-   * records the value it just compared.
-   *
-   * The per-client `init` snapshot is deliberately NOT recorded: it reaches
-   * one new client, and recording off it would suppress the broadcast the
-   * other clients still need.
-   */
   private lastPaneEnrichment = new Map<string, string>();
   /** Rotating start index for `sweepBranchPRs`, see its docstring. */
   private sweepOffset = 0;
@@ -1275,10 +1258,20 @@ export class DaemonServer {
   private recordBroadcast(session: Session): void {
     const paneCache = this.getPaneCache();
     const pane = session.tmuxPane ? paneCache.get(session.tmuxPane) : null;
-    this.lastPaneEnrichment.set(session.id, paneEnrichmentKey(
-      paneSummaryOf(session, pane), pane?.target, pane?.windowIndex, pane?.locations,
+    this.lastPaneEnrichment.set(
+      session.id,
+      this.paneBroadcastKey(session, pane),
+    );
+  }
+
+  private paneBroadcastKey(session: Session, pane: TmuxPane | null | undefined): string {
+    return paneEnrichmentKey(
+      paneSummaryOf(session, pane),
+      pane?.target,
+      pane?.windowIndex,
+      pane?.locations,
       this.sessionManager.getStatus(session),
-    ));
+    );
   }
 
   /**
@@ -1320,10 +1313,7 @@ export class DaemonServer {
     for (const session of this.sessionManager.getSessions()) {
       if (!this.visibleSessions.has(session.id)) continue;
       const pane = session.tmuxPane ? paneCache.get(session.tmuxPane) : null;
-      const key = paneEnrichmentKey(
-        paneSummaryOf(session, pane), pane?.target, pane?.windowIndex, pane?.locations,
-        this.sessionManager.getStatus(session),
-      );
+      const key = this.paneBroadcastKey(session, pane);
       const previous = this.lastPaneEnrichment.get(session.id);
       this.lastPaneEnrichment.set(session.id, key);
       if (previous !== undefined && previous !== key) {

@@ -52,13 +52,14 @@ tmux kill-session -t ccmux-verify
 
 Verify the specific area you changed: column alignment, active indicator (`▎`), agent colors, row collapse vs subtitle, sidebar layout, etc. If you can't reach the path you changed (e.g., needs a session in a specific state that doesn't currently exist), say so explicitly rather than claiming success.
 
-**Fully isolated runs.** `CCMUX_TMUX_SOCKET` picks the tmux server a daemon tracks, so a test daemon can own its own server instead of sharing the developer's. Give it a distinct `CCMUX_PORT` as well (the daemon rewrites global tmux hooks, and two on one port fight over the same marker dir):
+**Fully isolated runs.** Use a dedicated `CCMUX_TMUX_SOCKET`, `CCMUX_PORT` and temporary `CCMUX_HOME` for the daemon and the client. This keeps tmux hooks, markers and persisted picker/sidebar settings isolated:
 
 ```bash
 tmux -L ccmux-verify new-session -d -x 200 -y 50
-CCMUX_TMUX_SOCKET=ccmux-verify CCMUX_PORT=2270 ccmux daemon start -b
+ccmux_verify_home="$(mktemp -d)"
+CCMUX_HOME="$ccmux_verify_home" CCMUX_TMUX_SOCKET=ccmux-verify CCMUX_PORT=2270 ccmux daemon start -b
 # ... drive agents on -L ccmux-verify, then:
-CCMUX_TMUX_SOCKET=ccmux-verify CCMUX_PORT=2270 ccmux daemon stop
+CCMUX_HOME="$ccmux_verify_home" CCMUX_TMUX_SOCKET=ccmux-verify CCMUX_PORT=2270 ccmux daemon stop
 tmux -L ccmux-verify kill-server
 ```
 
@@ -101,6 +102,7 @@ The daemon (`src/daemon/`) detects agent processes in tmux panes, watches log fi
 - **State Reconciler** (`state-reconciler.ts`) - Core loop reconciling native (hook-tracked) and pane-tracked sessions with live tmux state. The `background` tracking mode is owned solely by the Background Source and is excluded from every reconciler arm.
 - **Cascade Evaluator** (`cascade-evaluator.ts`) - Pure freshest-wins-with-tiebreak fold over `CascadeSource[]` (marker, log, terminal). Tie-break `marker > log > terminal`; `upgradeOnly` sources can lift status to `waiting` but never downgrade. Used by both native and pane-tracked paths.
 - **Status Machine** (`status-machine.ts`) - Derives session state from JSONL log entries.
+- **Transient activity** - Codex viewport activity stays separate from JSONL evidence. Claude native busy flows through `SessionManager.getStatus()` for presentation, handoff and completion guards. See [the status cascade](docs/architecture.md#status-detection-cascade).
 - **Terminal Detector** (`terminal-detector.ts`) - Pattern-based status detection from pane content (agents without log parsing).
 - **Binder** (`binder/`) - All session-to-pane matching policy: marker claims settle first (authoritative, re-asserted every scan), then heuristic assignment gated by direction skew, a 600s cap, and an ambiguity refusal.
 - **Hook Manager** (`hook-manager.ts`) + **Hook Adapters** (`adapters/`) - Marker watching plus per-agent install/lifecycle/enrichment. `adapters/index.ts:createBuiltinHookAdapters()` is the single source of truth for both the daemon and `ccmux setup`.

@@ -49,10 +49,16 @@ export function normalizePaneTitle(text: string): string {
   return stripTerminalNoise(text).slice(0, MAX_TITLE_LENGTH);
 }
 
-const CODEX_TITLE_METRIC = /^(?:Context \d{1,3}% left|weekly \d{1,3}% left|5h \d{1,3}% left|\d+(?:\.\d+)?[KMB]? used)$/;
+const CODEX_TITLE_METRIC =
+  /^(?:Context \d{1,3}% left|weekly \d{1,3}% left|5h \d{1,3}% left|\d+(?:\.\d+)?[KMB]? used)$/;
 
-function normalizeCodexTitle(title: string, paneCwd: string | null | undefined): string {
-  const approvalPrefix = /^[\u25CF\u2800-\u28FF\s]*(?:\[ [!.] \] Action Required \| )?/.exec(title)?.[0] ?? "";
+function normalizeCodexTitle(
+  title: string,
+  paneCwd: string | null | undefined,
+): string {
+  const approvalPrefix =
+    /^[\u25CF\u2800-\u28FF\s]*(?:\[ [!.] \] Action Required \| )?/.exec(title)?.[0] ??
+    "";
   const fields = title.slice(approvalPrefix.length).split(" | ");
   if (fields.length <= 2) return title;
 
@@ -61,7 +67,12 @@ function normalizeCodexTitle(title: string, paneCwd: string | null | undefined):
     metricStart--;
   }
   if (metricStart === fields.length) {
-    if (fields.length !== 3 || !paneCwd || fields[1] !== basename(paneCwd) || !/^[A-Za-z0-9._/-]+$/.test(fields[2])) return title;
+    if (
+      fields.length !== 3 ||
+      !paneCwd ||
+      fields[1] !== basename(paneCwd) ||
+      !/^[A-Za-z0-9._/-]+$/.test(fields[2])
+    ) return title;
   } else if (metricStart > 3) return title;
   if (fields.slice(2, metricStart).some((field) => field === "")) return title;
   return approvalPrefix + fields.slice(0, 2).join(" | ");
@@ -99,7 +110,8 @@ export function summaryFromPaneTitle(
   if (title === "") return null;
   if (rule.empty?.some((re) => re.test(title))) return null;
 
-  const matchTitle = agentType === "codex" ? normalizeCodexTitle(title, paneCwd) : title;
+  const matchTitle =
+    agentType === "codex" ? normalizeCodexTitle(title, paneCwd) : title;
   const text = rule.match.exec(matchTitle)?.[1]?.trim();
   if (!text) return null;
   if (rule.empty?.some((re) => re.test(text))) return null;
