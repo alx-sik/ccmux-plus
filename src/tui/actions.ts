@@ -247,12 +247,12 @@ export const ACTIONS = [
     palette: [{ label: "Cycle prompt display", keys: "p" }],
   },
   {
-    id: "hideIdle",
+    id: "stoppedOnly",
     key: "f",
-    desc: "Toggle hide idle",
+    desc: "Toggle stopped only",
     section: "Sessions",
     views: SESSIONS,
-    palette: [{ label: "Toggle hide idle", keys: "f" }],
+    palette: [{ label: "Toggle stopped only", keys: "f" }],
   },
   {
     id: "group",
@@ -427,6 +427,12 @@ export const PALETTE_ONLY = [
     id: "resetGroupName",
     label: "Reset group name",
     section: "Groups",
+    views: SESSIONS,
+  },
+  {
+    id: "hideIdle",
+    label: "Toggle hide idle",
+    section: "Sessions",
     views: SESSIONS,
   },
   {

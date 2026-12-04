@@ -1307,6 +1307,35 @@ describe("App", () => {
       );
     });
 
+    it("toggles stopped and hide-idle filters separately from the palette", async () => {
+      await renderApp(120, 20, { groupBy: "none", hideIdle: true });
+      sseCallbacks!.onInit(
+        [
+          mockEnrichedSession({ id: "idle", status: "idle" }),
+          mockEnrichedSession({ id: "waiting", status: "waiting" }),
+          mockEnrichedSession({ id: "working", status: "working" }),
+        ],
+        null,
+      );
+      await setup.renderOnce();
+
+      const strip = () => setup.captureCharFrame().split("\n")[0]!;
+      expect(strip()).toContain("Sessions (2/3)");
+      expect(strip()).toContain("active · scope");
+
+      await run("toggle stopped only");
+      expect(strip()).toContain("stopped · scope");
+
+      setup.mockInput.pressKey("f");
+      await setup.renderOnce();
+      expect(strip()).toContain("active · scope");
+
+      await run("toggle hide idle");
+      expect(strip()).toContain("Sessions (3)");
+      expect(strip()).not.toContain("active");
+      expect(strip()).not.toContain("stopped");
+    });
+
     it("is not offered in the sidebar", async () => {
       await renderApp(30, 20, { sidebar: true });
       setup.mockInput.pressKey(":");
@@ -1434,7 +1463,7 @@ describe("App", () => {
     expect(setup.captureCharFrame()).toContain("Sessions (2)");
   });
 
-  it("carries connection, health, invokes and hide-idle on the view strip", async () => {
+  it("carries connection, health, invokes and the stopped filter on the view strip", async () => {
     await renderApp(120, 20);
     const strip = () => setup.captureCharFrame().split("\n")[0]!;
     sseCallbacks!.onConnectionStateChange!("connected");
@@ -1452,13 +1481,13 @@ describe("App", () => {
     );
     await setup.renderOnce();
     expect(strip()).toContain("Sessions (2) ");
-    for (const quiet of ["●", "▲", "invoking", "active"])
+    for (const quiet of ["●", "▲", "invoking", "stopped"])
       expect(strip()).not.toContain(quiet);
 
     setup.mockInput.pressKey("f");
     await setup.renderOnce();
     expect(strip()).toContain("Sessions (1/2) ");
-    expect(strip()).toContain("active");
+    expect(strip()).toContain("stopped");
 
     sseCallbacks!.onDaemonHealth!({
       degraded: true,
@@ -1476,8 +1505,31 @@ describe("App", () => {
     sseCallbacks!.onConnectionStateChange!("reconnecting");
     await setup.renderOnce();
     expect(strip()).toContain(
-      "● reconnecting · ▲ degraded · 1 invoking · active",
+      "● reconnecting · ▲ degraded · 1 invoking · stopped",
     );
+  });
+
+  it("shows the saved stopped filter in the sidebar header", async () => {
+    await renderApp(30, 20, {
+      sidebar: true,
+      groupBy: "none",
+      hideIdle: true,
+      stoppedOnly: true,
+    });
+    sseCallbacks!.onInit(
+      [
+        mockEnrichedSession({ id: "idle", status: "idle" }),
+        mockEnrichedSession({ id: "working", status: "working" }),
+      ],
+      null,
+    );
+    await setup.renderOnce();
+    const header = () => setup.captureCharFrame().split("\n")[0]!;
+    expect(header()).toContain("Sessions (1/2) [stopped]");
+
+    setup.mockInput.pressKey("f");
+    await setup.renderOnce();
+    expect(header()).toContain("Sessions (1/2) [active]");
   });
 
   it("flashes pane on Enter selection in persistent picker mode", async () => {
@@ -4331,14 +4383,10 @@ describe("App fork (F / context menu)", () => {
     }
   });
 
-  it("leaves bare f as the hide-idle filter", async () => {
-    // Asserting only "no fork was sent" would pass just as happily if `f`
-    // became a no-op, which is the regression this test exists to catch. The
-    // row is idle, so the filter's effect is visible: it disappears, and
-    // comes back on a second press.
+  it("filters working sessions with bare f", async () => {
     const { bodies, restore } = captureSpawn();
     try {
-      await renderWithSession();
+      await renderWithSession({}, { status: "working" });
       expect(setup.captureCharFrame()).toContain("myapp");
 
       setup.mockInput.pressKey("f");

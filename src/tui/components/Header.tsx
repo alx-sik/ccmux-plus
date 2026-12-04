@@ -7,6 +7,7 @@ interface HeaderProps {
   sessionCount: number;
   totalCount?: number;
   hideIdle?: boolean;
+  stoppedOnly?: boolean;
   /** Repo root the list is narrowed to; the sidebar has no strip to show it. */
   scope?: string | null;
   connectionState: ConnectionState;
@@ -47,10 +48,10 @@ export const Header: Component<HeaderProps> = (props) => {
           ({props.sessionCount}
           {props.totalCount != null ? `/${props.totalCount}` : ""})
         </Text>
-        {props.hideIdle && (
+        {(props.stoppedOnly || props.hideIdle) && (
           <Text flexShrink={0} fg={c(theme.yellow)}>
             {" "}
-            [active]
+            [{props.stoppedOnly ? "stopped" : "active"}]
           </Text>
         )}
         {props.invokeInFlight ? (

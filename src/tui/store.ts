@@ -698,6 +698,7 @@ interface TUIState {
   columnHeader?: ColumnHeaderMode;
   groupBy: GroupBy;
   hideIdle: boolean;
+  stoppedOnly: boolean;
 }
 
 /**
@@ -738,12 +739,13 @@ interface TUIStoreOptions {
   /** Merged-away groups' own layouts (UIState `groupLayouts`). */
   groupLayouts?: GroupLayouts;
   hideIdle?: boolean;
+  stoppedOnly?: boolean;
   /** Last agent spawned from the new-session dialog, restored from UIState. */
   lastSpawnAgent?: string;
   sidebar?: boolean;
+  sidebarTmuxSession?: () => string | null;
   /** Override state persistence (pass no-op in tests) */
   onPersistState?: (updates: Partial<UIState>) => void | Promise<void>;
-  sidebarTmuxSession?: () => string | null;
   /** How long a finished invoke row lingers before removal. Defaults to
    *  INVOKE_FINISHED_LINGER_MS; lowered in tests. */
   invokeFinishedLingerMs?: number;
@@ -760,16 +762,16 @@ function computePinnedFromOrder(
   filtered: FilteredSession[],
   groupBy: GroupBy,
   aliases: GroupAliases,
+  sidebarSession?: string | null,
 ): string[] {
   // Compute the natural order (no pins)
-  sidebarSession?: string | null,
   const naturalOrder = sortGroups(
     groupSessions(filtered, groupBy, aliases, sidebarSession),
     [],
-  ).map((g) => g.key);
-
     false,
     sidebarSession !== undefined && groupBy === "window" ? compareTmuxWindowGroups : undefined,
+  ).map((g) => g.key);
+
   // Only keep keys that exist as current groups (prune stale entries)
   const activeKeys = new Set(naturalOrder);
   const cleaned = desiredOrder.filter((k) => activeKeys.has(k));
@@ -1088,10 +1090,10 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
     normalizeGroupLayouts(options.groupLayouts),
   );
   /** The current grouping's key for `session`, renames applied. */
-  const sessionGroupKey = (session: EnrichedSession): string =>
-    groupKeyOf(session, state.groupBy, groupAliases(), sidebarSession());
   const sidebarSession = () =>
     options.sidebar ? options.sidebarTmuxSession?.() ?? null : undefined;
+  const sessionGroupKey = (session: EnrichedSession): string =>
+    groupKeyOf(session, state.groupBy, groupAliases(), sidebarSession());
   /**
    * The scope to return to, set while the current view was opened by a
    * `W`/`N` jump (or a return to one) narrowed to a repo other than the
@@ -1126,7 +1128,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
    * Write `updates` immediately, carrying any debounced batch with them.
    *
    * Bypassing the queue rather than flushing it loses whatever is sitting in
-   * it: press `f` and then spawn within 300ms and the pending `hideIdle`
+   * it: press `f` and then spawn within 300ms and the pending `stoppedOnly`
    * dies with the process, because the caller exits as soon as this
    * resolves. Cancelling the timer and folding `pendingUpdates` in turns the
    * exit-adjacent write into a flush of everything outstanding.
@@ -1337,6 +1339,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
     columnHeader: options.columnHeader,
     groupBy: options.groupBy ?? DEFAULT_GROUP_BY,
     hideIdle: options.hideIdle ?? false,
+    stoppedOnly: options.stoppedOnly ?? false,
   });
 
   // Effect: capture pane content for search (debounced)
@@ -1484,7 +1487,6 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
     },
   );
 
-  // Derived: status-filtered sessions (hide idle toggle, keeps unread/read visible)
   const statusFilteredSessions = trackedMemo("statusFilteredSessions", () => {
     const all = sortedSessions();
     // The BASE scope, not the current view's: a `W`/`N` jump narrows the
@@ -1494,9 +1496,12 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
     const sorted = scope
       ? all.filter((s) => (s.mainRepoRoot ?? s.worktreeRoot) === scope)
       : all;
-    if (!state.hideIdle) return sorted;
+    const stoppedOnly = state.stoppedOnly;
+    if (!stoppedOnly && !state.hideIdle) return sorted;
     const filtered = sorted.filter(
-      (s) => s.status !== "idle" || s.attentionState !== null,
+      stoppedOnly
+        ? (s) => s.status === "idle" || s.status === "waiting"
+        : (s) => s.status !== "idle" || s.attentionState !== null,
     );
     // Preserve reference when filter removes nothing to avoid downstream recomputation
     return filtered.length === sorted.length ? sorted : filtered;
@@ -1546,12 +1551,12 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
     // and under "none" it is "" and can never match.
     const groupBy = state.groupBy;
     const aliases = groupAliases();
+    const tmuxSession = sidebarSession();
     const results = fuzzysort.go(query, sorted, {
       keys: [
         "project",
         "cwd",
         "gitBranch",
-    const tmuxSession = sidebarSession();
         "lastPrompt",
         (s: EnrichedSession) =>
           groupBy === "none" ? "" : groupKeyOf(s, groupBy, aliases, tmuxSession),
@@ -1770,12 +1775,12 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
       attentionBand,
       outOfScopeWaiting(),
       groupAliases(),
+      sidebarSession(),
     );
     const nextSessionItems = new Map<
       string,
       Extract<FlatItem, { type: "session" }>
     >();
-      sidebarSession(),
     const stabilized = rawItems.map((item) => {
       if (item.type !== "session") return item;
       const cacheKey = `${item.groupKey}\0${item.filteredSession.session.id}`;
@@ -1948,6 +1953,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
 
   /** Include waiting-only home groups even while their headers are absent. */
   function orderedGroupKeys(): string[] {
+    const searching = state.searchQuery.trim().length > 0;
     return sortGroups(
       groupSessions(filteredSessions(), state.groupBy, groupAliases(), sidebarSession()),
       pinnedGroups(),
@@ -1962,13 +1968,13 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
       state.sessions.map((session) => ({ session, highlights: null })),
       state.groupBy,
       aliases,
+      sidebarSession(),
     );
   }
 
   /**
    * The header the cursor is on and the raw keys behind it, so a change of
    * names can put the cursor back on whichever group they fold into now.
-      sidebarSession(),
    * Read through `selectedFlatItem`, not `selectedHeaderKey`: with nothing
    * chosen yet the cursor sits on the first row by fallback, and a rename
    * that re-sorts that header must still take the cursor with it. Also
@@ -3172,6 +3178,15 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
       this.showToast(next ? "Hide Idle ON" : "Hide Idle OFF");
     },
 
+    toggleStoppedOnly() {
+      const next = !state.stoppedOnly;
+      setState("stoppedOnly", next);
+      setState("selectedSessionId", null);
+      setSelectedHeaderKey(null);
+      persistUIState({ stoppedOnly: next });
+      this.showToast(next ? "Stopped only ON" : "Stopped only OFF");
+    },
+
     cycleGroupBy() {
       const currentIdx = VALID_GROUP_BY.indexOf(state.groupBy);
       const nextIdx = (currentIdx + 1) % VALID_GROUP_BY.length;
@@ -3447,6 +3462,9 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
         }
         if (freshState.hideIdle !== undefined && !queued("hideIdle")) {
           setState("hideIdle", freshState.hideIdle);
+        }
+        if (freshState.stoppedOnly !== undefined && !queued("stoppedOnly")) {
+          setState("stoppedOnly", freshState.stoppedOnly);
         }
         // Only an explicit `promptDisplay` (written by the `p` key) syncs across
         // instances here. The legacy `showPrompt` migration and the config
@@ -3826,6 +3844,7 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
         filteredSessions(),
         state.groupBy,
         groupAliases(),
+        sidebarSession(),
       );
       setPinnedGroups(next);
       persistUIState({ pinnedGroups: next });
@@ -3844,7 +3863,6 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
       if (state.groupBy === "none") return;
 
       const groupOrder = orderedGroupKeys();
-        sidebarSession(),
       const idx = groupOrder.indexOf(groupKey);
       const targetIdx = idx + direction;
       if (idx === -1 || targetIdx < 0 || targetIdx >= groupOrder.length) return;

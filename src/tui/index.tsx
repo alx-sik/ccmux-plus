@@ -34,6 +34,7 @@ interface TUIOptions {
   groupAliases?: GroupAliases;
   groupLayouts?: GroupLayouts;
   hideIdle?: boolean;
+  stoppedOnly?: boolean;
   promptDisplay?: PromptDisplay;
   persistent?: boolean;
   sidebar?: boolean;
@@ -97,6 +98,7 @@ export async function launchTUI(options: TUIOptions = {}): Promise<void> {
         groupAliases={options.groupAliases}
         groupLayouts={options.groupLayouts}
         hideIdle={options.hideIdle}
+        stoppedOnly={options.stoppedOnly}
         promptDisplay={options.promptDisplay}
         persistent={options.persistent}
         sidebar={options.sidebar}

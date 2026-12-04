@@ -181,6 +181,7 @@ export function createSidebarCommand(): Command {
           groupAliases: uiState.groupAliases,
           groupLayouts: uiState.groupLayouts,
           hideIdle: uiState.hideIdle,
+          stoppedOnly: uiState.stoppedOnly,
           promptDisplay: resolvePromptDisplay(uiState, prefs.promptDisplay),
           sidebar: true,
           lastSpawnAgent: uiState.lastSpawnAgent,

@@ -20,6 +20,7 @@ export interface UIState {
    *  `promptDisplay: "off"` until the next `p` press writes `promptDisplay`. */
   showPrompt?: boolean;
   hideIdle?: boolean;
+  stoppedOnly?: boolean;
   groupBy?: GroupBy;
   /** Group names the user gave, per groupBy mode: raw group key to name
    *  (`{ project: { "px-api": "ProjectX" } }`). Always written whole, since

@@ -187,6 +187,7 @@ interface AppProps {
   /** Merged-away groups' own layouts, from state.json. */
   groupLayouts?: GroupLayouts;
   hideIdle?: boolean;
+  stoppedOnly?: boolean;
   promptDisplay?: PromptDisplay;
   persistent?: boolean;
   sidebar?: boolean;
@@ -345,8 +346,8 @@ export function App(props: AppProps) {
   // Both operands are fixed for the component's lifetime, so this is a plain
   // constant, not a reactive accessor.
   const reviewEnabled = !props.sidebar && hunkAtLaunch;
-  const store = createTUIStore({
   const [sidebarTmuxSession, setSidebarTmuxSession] = createSignal<string | null>(null);
+  const store = createTUIStore({
     initialPreview: props.initialPreview,
     // Read once: the preview's width-based default is a launch decision.
     initialWidth: appDims().width,
@@ -367,11 +368,12 @@ export function App(props: AppProps) {
     groupAliases: props.groupAliases,
     groupLayouts: props.groupLayouts,
     hideIdle: props.hideIdle,
+    stoppedOnly: props.stoppedOnly,
     promptDisplay: props.promptDisplay,
     sidebar: props.sidebar,
+    sidebarTmuxSession,
     lastSpawnAgent: props.lastSpawnAgent,
   });
-    sidebarTmuxSession,
   markStartup("store_created");
   let readSidebarScrollTop: (() => number) | null = null;
   /** Identifies the latest user action. A sidebar click holds its value across
@@ -1758,6 +1760,7 @@ export function App(props: AppProps) {
       if (ctx) store.actions.resetGroupName(ctx.groupKey);
       else store.actions.showToast("No group on this row");
     },
+    hideIdle: () => store.actions.toggleHideIdle(),
     copySessionId: () => void copySessionId(),
     openTranscript: () => void openTranscript(),
   };
@@ -4176,10 +4179,10 @@ export function App(props: AppProps) {
               item.filteredSession.session,
               store.state.groupBy,
               store.groupAliases(),
+              sidebarTmuxSession(),
             )
           : item.groupKey,
       sessionId:
-              sidebarTmuxSession(),
         item.type === "session" ? item.filteredSession.session.id : undefined,
     };
   };
@@ -4665,7 +4668,7 @@ export function App(props: AppProps) {
             else store.actions.showToast(forkRefusalReason(sessionToFork));
           }
         } else {
-          store.actions.toggleHideIdle();
+          store.actions.toggleStoppedOnly();
         }
         event.preventDefault();
         break;
@@ -4791,12 +4794,14 @@ export function App(props: AppProps) {
               sessions={store.filteredSessions().length}
               total={
                 store.baseScope() ||
+                store.state.stoppedOnly ||
                 store.state.hideIdle ||
                 (store.state.searchMode && store.state.searchQuery)
                   ? store.sortedSessions().length
                   : undefined
               }
               hideIdle={store.state.hideIdle}
+              stoppedOnly={store.state.stoppedOnly}
               connectionState={store.state.connectionState}
               daemonDegraded={store.state.daemonHealth.degraded}
               invokeInFlight={store.invocationInFlightCount()}
@@ -4809,6 +4814,7 @@ export function App(props: AppProps) {
             sessionCount={store.filteredSessions().length}
             totalCount={
               store.baseScope() ||
+              store.state.stoppedOnly ||
               store.state.hideIdle ||
               (store.state.searchMode && store.state.searchQuery)
                 ? store.sortedSessions().length
@@ -4816,6 +4822,7 @@ export function App(props: AppProps) {
             }
             scope={store.state.scope}
             hideIdle={store.state.hideIdle}
+            stoppedOnly={store.state.stoppedOnly}
             connectionState={store.state.connectionState}
             daemonDegraded={store.state.daemonHealth.degraded}
             dimmed={store.state.previewFocused}
@@ -4885,6 +4892,7 @@ export function App(props: AppProps) {
             breakpoints={store.state.breakpoints}
             dimmed={store.state.previewFocused}
             sidebar={props.sidebar}
+            sidebarTmuxSession={sidebarTmuxSession()}
             promptDisplay={store.state.promptDisplay}
             loading={!initialDataReceived()}
             socketError={store.state.tmuxSocketError}
@@ -4892,7 +4900,6 @@ export function App(props: AppProps) {
             onContextMenu={handleRowContextMenu}
             onRowAnchor={(resolve) => (rowAnchor = resolve)}
             scrollSync={store.scrollSync()}
-            sidebarTmuxSession={sidebarTmuxSession()}
             onScrollMoved={
               props.sidebar
                 ? (top) => store.actions.setLocalScrollTop(top)

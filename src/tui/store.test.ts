@@ -836,6 +836,59 @@ describe("store", () => {
     });
   });
 
+  describe("stoppedOnly", () => {
+    it("keeps the saved hide-idle behavior until the stopped filter is enabled", () => {
+      const store = createTUIStore({ groupBy: "none", hideIdle: true });
+      store.actions.setSessions([
+        createMockSession({ id: "idle", status: "idle" }),
+        createMockSession({
+          id: "unread",
+          status: "idle",
+          attentionState: "unread",
+        }),
+        createMockSession({ id: "waiting", status: "waiting" }),
+        createMockSession({ id: "working", status: "working" }),
+      ]);
+      const visible = () =>
+        store
+          .filteredSessions()
+          .map(({ session }) => session.id)
+          .sort();
+
+      expect(store.state.stoppedOnly).toBe(false);
+      expect(visible()).toEqual(["unread", "waiting", "working"]);
+
+      store.actions.reloadUIState({ stoppedOnly: true });
+      expect(store.state.hideIdle).toBe(true);
+      expect(visible()).toEqual(["idle", "unread", "waiting"]);
+
+      store.actions.reloadUIState({ stoppedOnly: false });
+      expect(visible()).toEqual(["unread", "waiting", "working"]);
+    });
+
+    it("persists only the stopped toggle and applies unrelated reloads while queued", async () => {
+      const persisted: Record<string, unknown>[] = [];
+      const store = createTUIStore({
+        stoppedOnly: true,
+        onPersistState: (updates) => {
+          persisted.push(updates);
+        },
+      });
+
+      expect(store.state.stoppedOnly).toBe(true);
+      store.actions.toggleStoppedOnly();
+      store.actions.reloadUIState({ stoppedOnly: true, hideIdle: true });
+      expect(store.state.stoppedOnly).toBe(false);
+      expect(store.state.hideIdle).toBe(true);
+      await waitForDebounce();
+      expect(persisted).toEqual([{ stoppedOnly: false }]);
+
+      store.actions.reloadUIState({ stoppedOnly: true, hideIdle: false });
+      expect(store.state.stoppedOnly).toBe(true);
+      expect(store.state.hideIdle).toBe(false);
+    });
+  });
+
   describe("promptDisplay", () => {
     it("should default to inline", () => {
       const store = createTUIStore();
@@ -4700,7 +4753,7 @@ describe("store", () => {
     });
 
     it("carries a pending debounced write to disk with it", async () => {
-      // `f` then `n` Enter inside 300ms: the queued hideIdle would die with
+      // `f` then `n` Enter inside 300ms: the queued stoppedOnly would die with
       // the process, since the picker exits as soon as the spawn lands.
       const persisted: Record<string, unknown>[] = [];
       const store = _createTUIStore({
@@ -4709,10 +4762,12 @@ describe("store", () => {
         },
       });
 
-      store.actions.toggleHideIdle();
+      store.actions.toggleStoppedOnly();
       await store.actions.setLastSpawnAgent("codex");
 
-      expect(persisted).toEqual([{ hideIdle: true, lastSpawnAgent: "codex" }]);
+      expect(persisted).toEqual([
+        { stoppedOnly: true, lastSpawnAgent: "codex" },
+      ]);
 
       // The queue is now empty, so the cancelled timer can't fire a second,
       // stale write afterwards.
@@ -4734,10 +4789,10 @@ describe("store", () => {
         },
       });
 
-      store.actions.toggleHideIdle();
+      store.actions.toggleStoppedOnly();
       await store.actions.setLastSpawnAgent("codex");
 
-      expect(persisted).toEqual([{ hideIdle: true }]);
+      expect(persisted).toEqual([{ stoppedOnly: true }]);
 
       // And the queue is drained, so the cancelled timer can't fire a stale
       // second write.
@@ -6567,7 +6622,7 @@ describe("group rename and merge (#42)", () => {
     it("does not revert a b, f or p press still waiting to be written", () => {
       const { store } = setup();
       store.actions.cycleGroupBy(); // project -> cwd
-      store.actions.toggleHideIdle(); // false -> true
+      store.actions.toggleStoppedOnly();
       const prompt = store.state.promptDisplay;
       store.actions.cyclePrompt();
       const cycled = store.state.promptDisplay;
@@ -6575,11 +6630,11 @@ describe("group rename and merge (#42)", () => {
       // An older file lands (the daemon's write, say) before the debounce.
       store.actions.reloadUIState({
         groupBy: "project",
-        hideIdle: false,
+        stoppedOnly: false,
         promptDisplay: prompt,
       });
       expect(store.state.groupBy).toBe("cwd");
-      expect(store.state.hideIdle).toBe(true);
+      expect(store.state.stoppedOnly).toBe(true);
       expect(store.state.promptDisplay).toBe(cycled);
     });
 

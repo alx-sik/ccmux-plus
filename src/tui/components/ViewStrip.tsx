@@ -24,8 +24,8 @@ export interface StripStatus {
   /** `ccmux invoke` workers in flight. A Claude invoke has no row of its
    *  own, so this count is the only place it shows. */
   invokeInFlight?: number;
-  /** `f` is hiding idle sessions. */
   hideIdle?: boolean;
+  stoppedOnly?: boolean;
 }
 
 export interface RightSegment {
@@ -92,7 +92,7 @@ export interface StripFit {
  * repo every list on screen is narrowed to, and `scope: d…` says nothing.
  *
  * In order, until the line fits:
- * 1. `N invoking` drops, then `active`, then the connection and degraded
+ * 1. `N invoking` drops, then the status filter, then the connection and degraded
  *    words shrink to `●` and `▲`. The glyphs are never dropped: a broken
  *    connection or a degraded daemon outranks anything else here.
  * 2. `scope: ` shortens to `in `: a word is cheaper to lose than the
@@ -142,8 +142,12 @@ export function fitStrip(input: {
       fg: theme.peach,
       shrink: 0,
     });
-  if (status.hideIdle)
-    signals.push({ forms: ["active", ""], fg: theme.subtext, shrink: 1 });
+  if (status.stoppedOnly || status.hideIdle)
+    signals.push({
+      forms: [status.stoppedOnly ? "stopped" : "active", ""],
+      fg: theme.subtext,
+      shrink: 1,
+    });
   const level = signals.map(() => 0);
   const shown = (): RightSegment[] =>
     signals

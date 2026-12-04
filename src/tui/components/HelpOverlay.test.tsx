@@ -284,7 +284,7 @@ describe("HelpOverlay reviewable", () => {
     await setup.renderOnce();
     const frame = setup.captureCharFrame();
     expect(frame).toContain("Fork session");
-    expect(frame).toContain("Toggle hide idle");
+    expect(frame).toContain("Toggle stopped only");
   });
 
   it("omits the review diff row when not reviewable", async () => {
