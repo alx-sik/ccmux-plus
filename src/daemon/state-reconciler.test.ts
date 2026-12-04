@@ -1605,6 +1605,153 @@ describe("reconcileAll", () => {
     });
   });
 
+  describe("linked Codex viewport activity", () => {
+    const codexAgent = BUILTIN_AGENTS.find((agent) => agent.name === "codex")!;
+    const logTime = "2026-07-03T12:00:00.000Z";
+    const logMtime = Date.parse(logTime);
+    const progress = "• Reviewing approval request (6m 34s • esc to interrupt)";
+    const composer = "› Ask Codex to do anything";
+    const activeScreen = `${progress}\n  └ $ command\n\n${composer}`;
+    const idleScreen = `• Worked for 6m 34s\n\n${composer}`;
+    const approvalScreen = `${progress}\nWould you like to run the following command?\n\n› 1. Yes, proceed`;
+
+    function setup() {
+      clearTerminalRuleCache();
+      const id = makeSession(sessionManager, {
+        agentType: "codex",
+        trackingMode: "pane",
+        tmuxPane: "%2",
+        status: "idle",
+        lastActivityAt: logTime,
+      });
+      sessionManager.setLogPath(id, "/tmp/ccmux-fixture-rollout.jsonl");
+      const deps = makeDeps(sessionManager, {
+        agents: [codexAgent],
+        logAdapters: new Map([["codex", {} as LogAdapter]]),
+        now: () => logMtime + 1000,
+        getLogFileMtime: () => logMtime,
+      });
+      const pane = fakePane({
+        paneId: "%2",
+        windowActivity: Math.floor(logMtime / 1000),
+      });
+      const tick = () => reconcileAll(deps, makeSnapshot({ panes: [pane] }));
+      return { id, deps, pane, tick };
+    }
+
+    it("returns from live activity to idle without a new log entry", async () => {
+      const { id, pane, tick } = setup();
+      let visible: string | null = idleScreen;
+      mockCapturePane = async (_pane, history) =>
+        history === 0 || visible === null ? visible : `${progress}\n${visible}`;
+
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("idle");
+
+      pane.windowActivity = Math.floor(logMtime / 1000) + 1;
+      visible = [progress, ...Array<string>(6).fill("Tool output"), idleScreen].join(
+        "\n",
+      );
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("idle");
+
+      pane.windowActivity = Math.floor(logMtime / 1000) + 2;
+      visible = activeScreen;
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("working");
+      expect(sessionManager.getSession(id)?.lastActivityAt).toBe(logTime);
+
+      visible = null;
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("working");
+
+      visible = `${progress}\n${idleScreen}`;
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("idle");
+      expect(sessionManager.getSession(id)?.lastActivityAt).toBe(logTime);
+
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("idle");
+    });
+
+    it("keeps live permission waits ahead of terminal working", async () => {
+      const { id, tick } = setup();
+      let visible = activeScreen;
+      mockCapturePane = async () => visible;
+
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("working");
+
+      visible = approvalScreen;
+      await tick();
+      expect(sessionManager.getSession(id)).toMatchObject({
+        status: "waiting",
+        attentionType: "permission",
+        lastActivityAt: logTime,
+      });
+
+      visible = activeScreen;
+      await tick();
+      expect(sessionManager.getSession(id)).toMatchObject({
+        status: "working",
+        attentionType: null,
+        pendingTool: null,
+      });
+    });
+
+    it("honors a permission marker that arrives during viewport capture", async () => {
+      const { id, deps, tick } = setup();
+      let marker: SessionPidMarker | null = null;
+      deps.hookManager.getMarkerForSession = () => marker;
+      mockCapturePane = async () => {
+        marker = {
+          agent_type: "codex",
+          pid: 1,
+          tty: "/dev/ttys002",
+          session_id: "native-codex",
+          timestamp: logMtime / 1000,
+          state: "waiting_permission",
+          state_timestamp: logMtime / 1000 + 1,
+        };
+        return activeScreen;
+      };
+
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("idle");
+
+      await tick();
+      expect(sessionManager.getSession(id)).toMatchObject({
+        status: "waiting",
+        attentionType: "permission",
+      });
+    });
+
+    it("preserves fresh log-derived working when the viewport footer disappears", async () => {
+      const { id, tick } = setup();
+      mockCapturePane = async () => activeScreen;
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("working");
+
+      const newerLogTime = new Date(logMtime + 500).toISOString();
+      mockCapturePane = async () => {
+        sessionManager.updateSession(id, {
+          status: "working",
+          lastActivityAt: newerLogTime,
+        });
+        return idleScreen;
+      };
+      await tick();
+      expect(sessionManager.getSession(id)).toMatchObject({
+        status: "working",
+        lastActivityAt: newerLogTime,
+      });
+
+      mockCapturePane = async () => idleScreen;
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("working");
+    });
+  });
+
   describe("windowActivity gating for reconcilePaneTrackedAgentSession", () => {
     // Pins the capturePane / matchTerminalRule amortization keyed by
     // `TmuxPane.windowActivity`. Marker and log sources still flow through

@@ -33,6 +33,11 @@ import { normalizeTty } from "./pane-discovery";
 import type { AttentionTracker } from "./attention-tracker";
 import type { LogAdapter } from "./log-adapter";
 import type { SessionPidMarker } from "./session-markers";
+import {
+  clearCodexViewportState,
+  hasCodexViewportState,
+  rememberCodexViewportState,
+} from "./adapters/codex/viewport-state";
 
 export interface ReconcilerDeps {
   sessionManager: {
@@ -1003,9 +1008,16 @@ const terminalRuleCache = new Map<
   {
     windowActivity: number;
     capturedAtMs: number;
-    ruleMatch: ReturnType<typeof matchTerminalRule>;
+    visibleOnly: boolean;
+    ruleMatch: TerminalRuleRead["ruleMatch"];
+    workingFooter: boolean;
   }
 >();
+
+interface TerminalRuleRead {
+  ruleMatch: ReturnType<typeof matchTerminalRule>;
+  workingFooter: boolean;
+}
 
 /**
  * Reset the cache. Exposed for tests that want to assert per-tick capture
@@ -1068,35 +1080,63 @@ async function reconcilePaneTrackedAgentSession(
   const agent = deps.agents.find((a) => a.name === session.agentType);
   if (!agent) return;
 
+  const codexLogPath =
+    session.agentType === "codex" && deps.logAdapters.has("codex")
+      ? session.logPath
+      : null;
+  const codexMarker = codexLogPath
+    ? deps.hookManager.getMarkerForSession(session)
+    : null;
+  const visibleOnly = codexLogPath !== null && codexMarker === null;
+  const before = visibleOnly ? cascadeInputs(session, null) : null;
+  const hasViewportState = codexLogPath !== null && hasCodexViewportState(session);
+
   // Gate the pane capture (and the rule match) on `TmuxPane.windowActivity`.
   // Tmux advances this timestamp whenever any pane in the window writes
   // new output; an unchanged value means no new content can have produced
   // a different rule match, so we reuse the cached result and avoid the
   // subprocess spawn. The cascade evaluator still runs every tick to
   // react to fresh marker / log sources.
-  let ruleMatch: ReturnType<typeof matchTerminalRule>;
+  let read: TerminalRuleRead | null;
   let fromCache = false;
-  let captureFailed = false;
   const cached = terminalRuleCache.get(session.id);
   if (
+    !hasViewportState &&
     pane.windowActivity !== null &&
     cached !== undefined &&
+    cached.visibleOnly === visibleOnly &&
     cached.windowActivity === pane.windowActivity &&
     // Same-second guard (see the cache doc): only trust a capture taken in
     // a later second than the activity stamp; a same-second capture may
     // have raced output that landed after it.
     pane.windowActivity < Math.floor(cached.capturedAtMs / 1000)
   ) {
-    ruleMatch = cached.ruleMatch;
+    read = cached;
     fromCache = true;
   } else {
-    const read = await captureTerminalRule(session, agent, pane);
-    captureFailed = read === null;
-    ruleMatch = read?.ruleMatch ?? null;
+    read = await captureTerminalRule(session, agent, pane, visibleOnly);
   }
 
+  if (
+    before !== null &&
+    (session.logPath !== codexLogPath ||
+      before !== cascadeInputs(session, null) ||
+      deps.hookManager.getMarkerForSession(session) !== null ||
+      !deps.sessionManager.getSessions().includes(session))
+  ) {
+    terminalRuleCache.delete(session.id);
+    return;
+  }
+
+  if (read === null && visibleOnly && hasViewportState) return;
+
+  const ruleMatch = read?.ruleMatch ?? null;
+  const captureFailed = read === null;
   const { sources, metadata, suspectPermissionUpgrade } =
-    collectPaneTrackedSources(deps, session, ruleMatch, { captureFailed });
+    collectPaneTrackedSources(deps, session, ruleMatch, {
+      captureFailed,
+      codexViewportState: hasViewportState,
+    });
   // A pane tmux could not capture is no evidence, and with no other source
   // the cascade's empty default is `idle`. Leave the row as it is.
   if (captureFailed && sources.length === 0) return;
@@ -1115,8 +1155,41 @@ async function reconcilePaneTrackedAgentSession(
   }
 
   const resolved = evaluateCascade(sources);
+  const useViewportState =
+    visibleOnly &&
+    sources.some(
+      (source) => source.name === "log" && source.state.status === "idle",
+    ) &&
+    (resolved.status === "waiting" ||
+      (resolved.status === "idle" &&
+        ruleMatch?.status === "working" &&
+        read?.workingFooter));
+  if (useViewportState && resolved.status === "idle") {
+    resolved.status = "working";
+  }
   const update: Partial<SessionState> = { ...metadata, ...resolved };
+  if (useViewportState || (visibleOnly && hasViewportState)) {
+    update.lastActivityAt = session.lastActivityAt ?? undefined;
+  }
   deps.sessionManager.updateSession(session.id, update);
+  if (useViewportState) {
+    rememberCodexViewportState(session);
+  } else if (codexLogPath !== null) {
+    clearCodexViewportState(session);
+  }
+}
+
+function showsWorkingCodexFooter(visible: string): boolean {
+  const lines = visible.trimEnd().split("\n");
+  const composer = lines.findLastIndex((line) => /^\s*[›❯](?:\s|$)/.test(line));
+  const end = composer === -1 ? lines.length : composer;
+  const footer =
+    /^\s*•\s+(?:Working|Reviewing approval request) \((?:\d+[hms]\s*)+• (?:esc|ctrl\+c) to interrupt\)(?:\s*·.*)?\s*$/i;
+  const finished = /^\s*[•─]+\s+Worked for\s+\d/i;
+  const latest = lines
+    .slice(Math.max(0, end - 5), end)
+    .findLast((line) => footer.test(line) || finished.test(line));
+  return latest !== undefined && footer.test(latest);
 }
 
 /**
@@ -1134,19 +1207,24 @@ async function captureTerminalRule(
   session: Session,
   agent: AgentDef,
   pane: TmuxPane,
-): Promise<{ ruleMatch: ReturnType<typeof matchTerminalRule> } | null> {
+  visibleOnly = false,
+): Promise<TerminalRuleRead | null> {
   const capturedAtMs = Date.now();
-  const content = await tryCapturePane(session.tmuxPane!, 50);
+  const content = await tryCapturePane(pane.paneId, visibleOnly ? 0 : 50);
   if (content === null) return null;
-  const ruleMatch = matchTerminalRule(content, agent);
+  const read = {
+    ruleMatch: matchTerminalRule(content, agent),
+    workingFooter: visibleOnly && showsWorkingCodexFooter(content),
+  };
   if (pane.windowActivity !== null) {
     terminalRuleCache.set(session.id, {
       windowActivity: pane.windowActivity,
       capturedAtMs,
-      ruleMatch,
+      visibleOnly,
+      ...read,
     });
   }
-  return { ruleMatch };
+  return read;
 }
 
 /**
@@ -1175,7 +1253,7 @@ export function collectPaneTrackedSources(
   >,
   session: Session,
   ruleMatch: ReturnType<typeof matchTerminalRule>,
-  options: { captureFailed?: boolean } = {},
+  options: { captureFailed?: boolean; codexViewportState?: boolean } = {},
 ): {
   sources: CascadeSource[];
   metadata: MarkerSourceMetadata;
@@ -1226,6 +1304,13 @@ export function collectPaneTrackedSources(
   let logSourceBuilt: CascadeSource | null = null;
   if (hasLinkedLog) {
     logSourceBuilt = logSource(session);
+    if (options.codexViewportState) {
+      logSourceBuilt.state = {
+        status: "idle",
+        attentionType: null,
+        pendingTool: null,
+      };
+    }
     sources.push(logSourceBuilt);
   }
 

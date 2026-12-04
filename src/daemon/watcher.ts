@@ -28,6 +28,11 @@ import {
 import type { SessionManager } from "./sessions";
 import type { Session, SessionState } from "../types/session";
 import type { LogAdapter, RuntimeMode } from "./log-adapter";
+import {
+  clearCodexViewportState,
+  hasCodexViewportState,
+  rememberCodexViewportState,
+} from "./adapters/codex/viewport-state";
 
 /**
  * Interval between stat-polls for adapters that declare `pollsLog`.
@@ -999,6 +1004,8 @@ export class LogWatcher {
       // makes the next pass retry the read.
       if (failed) return;
       this.sessionManager.updateSession(sessionId, state);
+      const session = this.sessionManager.getSession(sessionId);
+      if (session?.agentType === "codex") clearCodexViewportState(session);
       this.fileOffsets.set(path, newOffset);
       this.adapter.onSessionStateUpdated?.(sessionId, state);
       this.lastProcessedAt.set(sessionId, Date.now());
@@ -1009,16 +1016,29 @@ export class LogWatcher {
     if (!session) return;
 
     const currentState = sessionToState(session);
+    const codex = session.agentType === "codex";
+    if (codex && hasCodexViewportState(session)) {
+      currentState.status = "idle";
+      currentState.attentionType = null;
+      currentState.pendingTool = null;
+    }
     const {
       state: newState,
       newOffset,
       hasNewEntries,
+      hasStatusEvidence,
     } = await this.adapter.deriveIncrementalState(path, offset, currentState);
 
     this.fileOffsets.set(path, newOffset);
 
-    if (newState.status !== session.status || hasNewEntries) {
+    if (codex && hasNewEntries && hasStatusEvidence === false) {
+      const preserveViewport = hasCodexViewportState(session);
+      const { status, attentionType, pendingTool, ...metadata } = newState;
+      this.sessionManager.updateSession(sessionId, metadata);
+      if (preserveViewport) rememberCodexViewportState(session);
+    } else if (hasNewEntries || (!codex && newState.status !== session.status)) {
       this.sessionManager.updateSession(sessionId, newState);
+      if (codex && hasNewEntries) clearCodexViewportState(session);
     }
 
     this.adapter.onSessionStateUpdated?.(sessionId, newState);
