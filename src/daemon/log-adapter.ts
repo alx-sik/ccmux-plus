@@ -35,6 +35,7 @@ export interface IncrementalDerivation {
   state: SessionState;
   newOffset: number;
   hasNewEntries: boolean;
+  hasStatusEvidence?: boolean;
 }
 
 export interface FullDerivation {

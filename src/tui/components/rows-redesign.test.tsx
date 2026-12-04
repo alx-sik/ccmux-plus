@@ -178,15 +178,18 @@ describe("rows redesign", () => {
       const rest = lines.findIndex((line) => line.includes("sessions (2)"));
       expect(band).toBeGreaterThanOrEqual(0);
       expect(rest).toBeGreaterThan(band);
-      // Same header shape as the band, with the divider every later header gets.
+      // Same one-line header shape as the band: its own rule, and no divider
+      // row above it (the line before is the band's last row).
       expect(lines[rest]!.indexOf("sessions")).toBe(
         lines[band]!.indexOf("needs attention"),
       );
-      expect(lines[rest - 1]).toContain("───");
+      expect(lines[rest]).toContain("sessions (2) ───");
+      expect(lines[band]).toContain("needs attention (1) ───");
+      expect(lines[rest - 1]).not.toMatch(/^[\s─█]*$/);
     });
   }
 
-  it("keeps the selected session across band moves and filters working rows", () => {
+  it("keeps the selected session across band moves and hide-idle, with factual group actions", () => {
     const store = createTUIStore({ groupBy: "project" });
     const a = make("a").session;
     const b = make("b").session;
@@ -196,10 +199,7 @@ describe("rows redesign", () => {
     store.actions.updateSession({ ...selected, status: "waiting" });
     expect(store.selectedSession()?.id).toBe(selected.id);
     expect(store.selectedIndex()).toBe(1);
-    store.actions.toggleStoppedOnly();
-    expect(store.flatItems()).toHaveLength(4);
-    const other = selected.id === a.id ? b : a;
-    store.actions.updateSession({ ...other, status: "working" });
+    store.actions.toggleHideIdle();
     expect(store.flatItems()).toHaveLength(2);
     store.actions.setSelectedIndex(0);
     expect(store.selectedGroupSessions().map((session) => session.id)).toEqual([
@@ -207,7 +207,7 @@ describe("rows redesign", () => {
     ]);
     store.actions.toggleGroupCollapse(NEEDS_YOU_GROUP_KEY);
     expect(store.flatItems()).toHaveLength(2);
-    store.actions.toggleStoppedOnly();
+    store.actions.toggleHideIdle();
     store.actions.updateSession({ ...selected, status: "idle" });
     expect(
       store.flatItems().some((item) => item.groupKey === NEEDS_YOU_GROUP_KEY),
@@ -530,7 +530,7 @@ describe("rows redesign", () => {
     );
     await setup.renderOnce();
     const lines = setup.captureCharFrame().split("\n");
-    expect(lines[0]).toContain("▶ … (42)");
+    expect(lines[0]).toContain("▸ … (42)");
     expect(lines[0]).toContain("● 1");
     expect(lines[1].trim()).toBe("");
   });

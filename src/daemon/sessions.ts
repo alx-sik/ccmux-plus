@@ -236,6 +236,17 @@ export type SetNativeSessionIdResult = "set" | "noop" | "conflict";
  */
 export class SessionManager extends EventEmitter {
   private sessions: Map<string, Session> = new Map();
+  private transientBusy?: (session: Readonly<Session>) => boolean;
+
+  setTransientBusySource(source: (session: Readonly<Session>) => boolean): void {
+    this.transientBusy = source;
+  }
+
+  getStatus(session: Readonly<Session>): SessionStatus {
+    return session.status === "idle" && this.transientBusy?.(session)
+      ? "working"
+      : session.status;
+  }
 
   /**
    * How recently `setNativeSessionId` must have landed for

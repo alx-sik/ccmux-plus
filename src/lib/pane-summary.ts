@@ -45,8 +45,37 @@ const MAX_TITLE_LENGTH = 512;
  * carries the why. A title's practical residue, once tmux's own validation
  * has had its say, is the lone ESC and C1 end of what that helper sweeps.
  */
-function normalizeTitle(text: string): string {
-  return stripTerminalNoise(text);
+export function normalizePaneTitle(text: string): string {
+  return stripTerminalNoise(text).slice(0, MAX_TITLE_LENGTH);
+}
+
+const CODEX_TITLE_METRIC =
+  /^(?:Context \d{1,3}% left|weekly \d{1,3}% left|5h \d{1,3}% left|\d+(?:\.\d+)?[KMB]? used)$/;
+
+function normalizeCodexTitle(
+  title: string,
+  paneCwd: string | null | undefined,
+): string {
+  const approvalPrefix =
+    /^[\u25CF\u2800-\u28FF\s]*(?:\[ [!.] \] Action Required \| )?/.exec(title)?.[0] ??
+    "";
+  const fields = title.slice(approvalPrefix.length).split(" | ");
+  if (fields.length <= 2) return title;
+
+  let metricStart = fields.length;
+  while (metricStart > 2 && CODEX_TITLE_METRIC.test(fields[metricStart - 1])) {
+    metricStart--;
+  }
+  if (metricStart === fields.length) {
+    if (
+      fields.length !== 3 ||
+      !paneCwd ||
+      fields[1] !== basename(paneCwd) ||
+      !/^[A-Za-z0-9._/-]+$/.test(fields[2])
+    ) return title;
+  } else if (metricStart > 3) return title;
+  if (fields.slice(2, metricStart).some((field) => field === "")) return title;
+  return approvalPrefix + fields.slice(0, 2).join(" | ");
 }
 
 /**
@@ -77,11 +106,13 @@ export function summaryFromPaneTitle(
   // Normalize the WHOLE title, not just the capture: every rule anchors on
   // `^`, so an escape sequence ahead of the agent's own marker would defeat
   // the match itself. Idempotent, so the capture comes out clean too.
-  const title = normalizeTitle(paneTitle).slice(0, MAX_TITLE_LENGTH);
+  const title = normalizePaneTitle(paneTitle);
   if (title === "") return null;
   if (rule.empty?.some((re) => re.test(title))) return null;
 
-  const text = rule.match.exec(title)?.[1]?.trim();
+  const matchTitle =
+    agentType === "codex" ? normalizeCodexTitle(title, paneCwd) : title;
+  const text = rule.match.exec(matchTitle)?.[1]?.trim();
   if (!text) return null;
   if (rule.empty?.some((re) => re.test(text))) return null;
   if (rule.cwdBasenameIsEmpty && paneCwd && text === basename(paneCwd)) {

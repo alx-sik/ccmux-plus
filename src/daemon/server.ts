@@ -1,3 +1,4 @@
+import { readRepoSourceCounts } from "./repo-source-counts";
 import { statSync } from "node:fs";
 import { basename, relative, isAbsolute, resolve } from "node:path";
 import {
@@ -18,6 +19,7 @@ import {
 import { listTmuxClientTtys } from "../lib/tmux-client";
 import { tmuxArgv } from "../lib/tmux-exec";
 import { attemptedTmuxSocketPath } from "../lib/tmux-socket";
+import { findOrphanedTmuxServer } from "./orphaned-tmux-server";
 import {
   capturePane,
   getPaneCurrentCommand,
@@ -88,12 +90,17 @@ import {
   lookupIssue,
   lookupPR,
   preparePRBranch,
+  runGh,
   seedPrompt,
+  type GhRun,
   type PRSource,
 } from "./gh-spawn-source";
 import { getAgents, type AgentDef } from "../lib/agents";
-import { summaryFromPaneTitle } from "../lib/pane-summary";
-import { BUILD_IDENTITY } from "../lib/build-identity";
+import { normalizePaneTitle, summaryFromPaneTitle } from "../lib/pane-summary";
+import {
+  ownPublishedBuild,
+  type PublishedBuild,
+} from "../lib/build-identity";
 import { listSpawnableAgents, spawnBinaryFor } from "../lib/spawnable-agents";
 import {
   getMarkerKey,
@@ -142,11 +149,29 @@ import {
   type PruneScan,
   type WorktreeSession,
 } from "./worktree-prune";
-import { fetchPrune, listWorktrees, normalizePath } from "./worktree-git";
+import {
+  fetchPrune,
+  listWorktrees,
+  normalizePath,
+  runMetadataGit,
+  type GitRun,
+} from "./worktree-git";
+import { readWorktreeDetail } from "./worktree-detail";
+import {
+  Limiter,
+  readIssueDetail,
+  readPRDetail,
+  type DetailAnswer,
+  type IssueDetail,
+  type PRDetail,
+} from "./source-detail";
+import { RepoFactsCache, wireRepoFacts } from "./repo-facts";
 import {
   countRepoWorktrees,
+  listRepoWorktreeInventory,
   listAllWorktrees,
   type WorktreeCount,
+  type WorktreeCountsResponse,
 } from "./worktree-list";
 import { listOpenPRs, type OpenPR, type PRListResponse } from "./pr-list";
 import {
@@ -430,6 +455,17 @@ type PRListAnswer = Awaited<ReturnType<typeof listOpenPRs>>;
 /** What one `listOpenIssues` call answers with. */
 type IssueListAnswer = Awaited<ReturnType<typeof listOpenIssues>>;
 
+/**
+ * How many per-item answers each detail cache (`GET /prs/detail`,
+ * `GET /issues/detail`) keeps. Keys are `<root>#<n>` and grow with every row
+ * a cursor settles on, so unlike the per-repo caches this one needs a bound.
+ */
+const DETAIL_CACHE_MAX = 200;
+
+/** `gh ... view` detail reads running at once, across both detail routes and
+ *  every client. The rest wait their turn. */
+const DETAIL_GH_CONCURRENCY = 3;
+
 /** How many repos one source list asks about at once, matching
  *  `worktree-list.ts`. Shared by `GET /prs` and `GET /issues`. */
 const SOURCE_REPO_CONCURRENCY = 3;
@@ -589,11 +625,23 @@ function paneSummaryOf(
   session: Session,
   paneInfo: TmuxPane | null | undefined,
 ): string | null {
+  const manualTitle = paneInfo?.displayName && normalizePaneTitle(paneInfo.displayName);
+  if (manualTitle) return manualTitle;
   return summaryFromPaneTitle(
     session.agentType,
     paneInfo?.paneTitle ?? null,
     paneInfo?.currentPath ?? session.cwd,
   );
+}
+
+function paneEnrichmentKey(
+  summary: string | null,
+  target: string | null | undefined,
+  index: number | null | undefined,
+  locations: TmuxPane["locations"],
+  status: Session["status"],
+): string {
+  return JSON.stringify([summary, target ?? null, index ?? null, locations ?? null, status]);
 }
 
 /**
@@ -608,24 +656,7 @@ export class DaemonServer {
   private getPaneCache: PaneCacheGetter;
   private getAgentByType: AgentLookup;
   private visibleSessions = new Set<string>();
-  /**
-   * Last NORMALIZED pane-title summary broadcast for each visible session, so
-   * `syncPaneSummaries` can tell a real change from the churn around it.
-   * Keyed by session id, cleared wherever `visibleSessions` is.
-   *
-   * The one invariant: the value recorded here equals what was last put ON
-   * THE WIRE for that session. Three writers keep it, each satisfying that
-   * differently. `recordBroadcast` runs before the enrich on the session-event
-   * arms and in `rebroadcastSession`, reading the same pane cache the enrich
-   * will. `onBranchPRsChanged` records after its await, straight off
-   * `enriched.summary`, because its send is conditional. `syncPaneSummaries`
-   * records the value it just compared.
-   *
-   * The per-client `init` snapshot is deliberately NOT recorded: it reaches
-   * one new client, and recording off it would suppress the broadcast the
-   * other clients still need.
-   */
-  private lastPaneSummary = new Map<string, string | null>();
+  private lastPaneEnrichment = new Map<string, string>();
   /** Rotating start index for `sweepBranchPRs`, see its docstring. */
   private sweepOffset = 0;
   private gitInfoCache = new Map<string, GitInfoCacheEntry>();
@@ -635,6 +666,11 @@ export class DaemonServer {
   private warnedAboutGitFlags = false;
   /** Coalesces concurrent lookups for one cwd onto a single git spawn. */
   private gitInfoInflight = new Map<string, Promise<GitInfo>>();
+  /** `/repo-facts` caller directories resolved to a main checkout root. */
+  private repoFactsRootCache = new Map<
+    string,
+    { root: string | null; expiresAt: number }
+  >();
   private prResolver: PRResolver;
   private lastActivePaneId: string | null = null;
   /**
@@ -649,10 +685,16 @@ export class DaemonServer {
    * client can say "unreachable at <path>" instead of "no sessions".
    */
   private socketError: TmuxSocketError | null = null;
+  /** The `/server-info` probe in flight, shared by every caller that arrives
+   *  while it runs (see {@link getServerSocketPath}). */
+  private socketProbe: Promise<string | null> | null = null;
+  private static readonly MAX_SIDEBAR_SENDERS = 128;
   private lastSidebarState: {
     selectedSessionId: string | null;
     selectedHeaderKey: string | null;
+    scrollTop?: number;
   } = { selectedSessionId: null, selectedHeaderKey: null };
+  private sidebarSenderVersions = new Map<string, number>();
   private attentionTracker: AttentionTracker;
   private invocationManager: InvocationManager;
   private getHookAdapter: (agentName: string) => HookAdapter | null;
@@ -662,7 +704,27 @@ export class DaemonServer {
   /** Reads the daemon's live scan-health snapshot. Follows the getPaneCache /
    *  getAgentByType accessor pattern so the server never imports daemon state. */
   private getScanHealth: () => DaemonHealth;
-  /** When each repo last had `git fetch --prune` run for a prune scan. */
+  private headerPR = true;
+  private repoFacts = new RepoFactsCache({
+    roots: () => this.cachedSessionRepoRoots(),
+    local: (root) => listRepoWorktreeInventory(root),
+    counts: (root) => readRepoSourceCounts(root),
+    prs: (root, refresh) => this.openPRsFor(root, refresh),
+    branchPRs: (root, branch, refresh) =>
+      this.branchPRCache.answer(`${root}\0${branch}`, refresh === true, () =>
+        listOpenPRs(root, undefined, branch),
+      ),
+    issues: (root, refresh) => this.openIssuesFor(root, refresh),
+    headerPR: async () => {
+      this.headerPR = (await getPreferences()).headerFacts?.pr !== false;
+      return this.headerPR;
+    },
+  });
+
+  startRepoFacts(): void {
+    this.repoFacts.start();
+  }
+
   private worktreeFetchedAt = new Map<string, number>();
   /** Share overlapping header reads; completed counts are not cached. */
   private worktreeCountsInflight = new Map<
@@ -683,6 +745,12 @@ export class DaemonServer {
     ttlMs: SOURCE_LIST_TTL_MS,
     failureTtlMs: SOURCE_LIST_FAILURE_TTL_MS,
   });
+  /** Repo facts' capped-list branch queries (`gh pr list --head`), on the
+   *  repo-wide list's TTLs. The session resolver keeps its own cache. */
+  private branchPRCache = new RepoAnswerCache<OpenPR[]>({
+    ttlMs: SOURCE_LIST_TTL_MS,
+    failureTtlMs: SOURCE_LIST_FAILURE_TTL_MS,
+  });
   /**
    * The same, for open issues, and on the same TTLs.
    *
@@ -695,6 +763,27 @@ export class DaemonServer {
     ttlMs: SOURCE_LIST_TTL_MS,
     failureTtlMs: SOURCE_LIST_FAILURE_TTL_MS,
   });
+  /**
+   * One PR's or issue's detail, keyed `<root>#<n>`, on the list TTLs so a
+   * row's body and its list entry go stale together. Bounded, see
+   * {@link DETAIL_CACHE_MAX}. A refresh bypasses a fresh success exactly as
+   * it does on `/prs`, so the Start view's `R` re-reads both.
+   */
+  private prDetailCache = new RepoAnswerCache<PRDetail>({
+    ttlMs: SOURCE_LIST_TTL_MS,
+    failureTtlMs: SOURCE_LIST_FAILURE_TTL_MS,
+    maxEntries: DETAIL_CACHE_MAX,
+  });
+  private issueDetailCache = new RepoAnswerCache<IssueDetail>({
+    ttlMs: SOURCE_LIST_TTL_MS,
+    failureTtlMs: SOURCE_LIST_FAILURE_TTL_MS,
+    maxEntries: DETAIL_CACHE_MAX,
+  });
+  private detailLimiter = new Limiter(DETAIL_GH_CONCURRENCY);
+  /** The detail routes' runners: plain fields, so a test can stub them the
+   *  way it stubs `homeDir`. */
+  private detailGh: GhRun = runGh;
+  private detailGit: GitRun = runMetadataGit;
   /**
    * Home directory, for the `project` $HOME-boundary guard (S4). A plain
    * field rather than a constructor param, so a test can stub it directly
@@ -709,6 +798,9 @@ export class DaemonServer {
    * the guard silently no-ops. @see resolvedHomeDir
    */
   private homeDir: string = resolvedHomeDir();
+  /** What `/server-info` publishes as `build`: a plain field so a test can
+   *  stand in for a daemon whose binary was uninstalled. */
+  private publishedBuild: () => PublishedBuild = ownPublishedBuild;
   /**
    * Handoffs waiting for their target to finish its turn. Constructed in the
    * constructor rather than here because its expiry callback re-broadcasts the
@@ -725,6 +817,7 @@ export class DaemonServer {
    * two prompts back to back and each caller was told it delivered.
    */
   private handoffDeliveryChain = new Map<string, Promise<void>>();
+  private nativeBusyHandoffs = new Set<string>();
 
   constructor(
     sessionManager: SessionManager,
@@ -751,6 +844,7 @@ export class DaemonServer {
 
     this.handoffQueue = new HandoffQueue({
       onExpire: (record) => {
+        this.nativeBusyHandoffs.delete(record.toSessionId);
         console.log(
           `handoff: queued handoff from ${record.fromSessionId} to ${record.toSessionId} expired undelivered`,
         );
@@ -823,6 +917,7 @@ export class DaemonServer {
    * clears a cold cache much faster than that.
    */
   private sweepBranchPRs(): void {
+    if (!this.headerPR) return;
     const paneCache = this.getPaneCache();
     const sessions = this.sessionManager
       .getSessions()
@@ -868,7 +963,16 @@ export class DaemonServer {
       // Recorded off the enriched value rather than through
       // `recordBroadcast`: the send is conditional, and a session this loop
       // skips must keep whatever the last real broadcast told the clients.
-      this.lastPaneSummary.set(session.id, enriched.summary);
+      this.lastPaneEnrichment.set(
+        session.id,
+        paneEnrichmentKey(
+          enriched.summary,
+          enriched.tmuxTarget,
+          enriched.tmuxWindowIndex,
+          enriched.tmuxLocations,
+          enriched.status,
+        ),
+      );
       this.broadcastEvent({
         type: "session_updated",
         timestamp,
@@ -1053,9 +1157,10 @@ export class DaemonServer {
     const gitBranch = gitInfo.branch ?? session.gitBranch;
     // Synchronous cache read; the resolver refreshes in the background and
     // onBranchPRsChanged re-broadcasts when a lookup lands a new value.
-    const branchPRs = localOnly
-      ? null
-      : this.prResolver.get(effectiveCwd, gitBranch);
+    const branchPRs =
+      localOnly || !this.headerPR
+        ? null
+        : this.prResolver.get(effectiveCwd, gitBranch);
     // Derived exactly like tmuxTarget, off the same paneInfo: a Claude
     // invoke runs inside a `ccmux-invoke-<id>` detached session, so the
     // pane's sessionName carries the invocation id. No cold-cache
@@ -1073,7 +1178,10 @@ export class DaemonServer {
 
     return {
       ...session,
+      status: this.sessionManager.getStatus(session),
       tmuxTarget,
+      tmuxWindowIndex: paneInfo?.windowIndex ?? null,
+      tmuxLocations: paneInfo?.locations,
       paneCwd,
       paneTitle: paneInfo?.paneTitle ?? null,
       summary: paneSummaryOf(session, paneInfo),
@@ -1144,17 +1252,25 @@ export class DaemonServer {
    * at the end of the very same scan, and recording after that await would
    * record a summary read from a later tick's pane cache. Recording before it
    * lands the value the enrich itself will ship, since both read the pane
-   * cache in this tick. See `lastPaneSummary` for the invariant and for how
+   * cache in this tick. See `lastPaneEnrichment` for the invariant and for how
    * the other two writers meet it.
    */
   private recordBroadcast(session: Session): void {
     const paneCache = this.getPaneCache();
-    this.lastPaneSummary.set(
+    const pane = session.tmuxPane ? paneCache.get(session.tmuxPane) : null;
+    this.lastPaneEnrichment.set(
       session.id,
-      paneSummaryOf(
-        session,
-        session.tmuxPane ? paneCache.get(session.tmuxPane) : null,
-      ),
+      this.paneBroadcastKey(session, pane),
+    );
+  }
+
+  private paneBroadcastKey(session: Session, pane: TmuxPane | null | undefined): string {
+    return paneEnrichmentKey(
+      paneSummaryOf(session, pane),
+      pane?.target,
+      pane?.windowIndex,
+      pane?.locations,
+      this.sessionManager.getStatus(session),
     );
   }
 
@@ -1189,18 +1305,18 @@ export class DaemonServer {
    * bounded at one event per session and self-correcting from there.
    */
   syncPaneSummaries(): void {
+    for (const id of this.nativeBusyHandoffs) {
+      void this.deliverQueuedHandoff(id);
+    }
     if (this.sseClients.size === 0) return;
     const paneCache = this.getPaneCache();
     for (const session of this.sessionManager.getSessions()) {
       if (!this.visibleSessions.has(session.id)) continue;
-      const summary = paneSummaryOf(
-        session,
-        session.tmuxPane ? paneCache.get(session.tmuxPane) : null,
-      );
-      const had = this.lastPaneSummary.has(session.id);
-      const previous = this.lastPaneSummary.get(session.id) ?? null;
-      this.lastPaneSummary.set(session.id, summary);
-      if (had && previous !== summary) {
+      const pane = session.tmuxPane ? paneCache.get(session.tmuxPane) : null;
+      const key = this.paneBroadcastKey(session, pane);
+      const previous = this.lastPaneEnrichment.get(session.id);
+      this.lastPaneEnrichment.set(session.id, key);
+      if (previous !== undefined && previous !== key) {
         void this.rebroadcastSession(session.id);
       }
     }
@@ -1261,6 +1377,7 @@ export class DaemonServer {
   }
 
   stop(): void {
+    this.repoFacts.stop();
     this.removePaneFocusHook();
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
@@ -1289,18 +1406,20 @@ export class DaemonServer {
   private static readonly ACTIVE_PANE_HOOKS = [
     "after-select-pane[50]",
     "after-select-window[50]",
+    "client-session-changed[50]",
   ] as const;
 
   /**
    * Install tmux hooks to notify daemon of pane focus changes.
-   * Uses after-select-pane and after-select-window (compatible with tmux 3.x).
+   * Uses after-select-pane, after-select-window, and client-session-changed
+   * so switching tmux sessions (`switch-client`) updates focus too.
    */
   private installPaneFocusHook(): void {
-    // Trailing `|| true` keeps the shell exit status 0 when the daemon isn't
-    // listening (curl exit 7). Without it, tmux surfaces the non-zero exit
-    // from `run-shell -b` as a status-line message on every pane switch
-    // whenever a stale hook outlives the daemon.
-    const hookCmd = `run-shell -b 'curl -s -X POST http://${DAEMON_HOST}:${DAEMON_PORT}/active-pane -H "Content-Type:application/json" -d "{\\"paneId\\":\\"#{pane_id}\\"}" > /dev/null 2>&1 || true'`;
+    // Require an attached session AND active window + active pane so programmatic
+    // select-pane/select-window calls in detached sessions or background windows
+    // cannot steal active-pane focus. Trailing `|| true` keeps exit status 0
+    // when short-circuited or when the daemon isn't listening (curl exit 7).
+    const hookCmd = `run-shell -b '[ -n "#{session_attached}" ] && [ "#{session_attached}" != "0" ] && [ "#{window_active}" = "1" ] && [ "#{pane_active}" = "1" ] && curl -s -m 2 -X POST http://${DAEMON_HOST}:${DAEMON_PORT}/active-pane -H "Content-Type:application/json" -d "{\\"paneId\\":\\"#{pane_id}\\"}" > /dev/null 2>&1 || true'`;
     for (const hook of DaemonServer.ACTIVE_PANE_HOOKS) {
       Bun.spawn(tmuxArgv("set-hook", "-g", hook, hookCmd), {
         stdout: "ignore",
@@ -1360,12 +1479,14 @@ export class DaemonServer {
       // whether to replace this daemon (issue #163). Both are additive: a
       // missing `build` is outdated, and a missing `busy` on an identified
       // daemon is busy (fail safe — `/invocations` cannot see queued handoffs).
+      // `build` is null once this daemon's own binary is gone, so the CLI
+      // that remains after an uninstall replaces it (`publishBuild`).
       return Response.json(
         {
           socketPath,
           socketError: this.socketError,
           health: this.getScanHealth(),
-          build: BUILD_IDENTITY,
+          ...this.publishedBuild(),
           busy: {
             invocations: this.invocationManager
               .listInvocations()
@@ -1397,12 +1518,48 @@ export class DaemonServer {
       return await this.handleIssueList(url, corsHeaders);
     }
 
+    if (path === "/prs/detail" && req.method === "GET") {
+      return await this.handleSourceDetail("pr", url, corsHeaders);
+    }
+
+    if (path === "/issues/detail" && req.method === "GET") {
+      return await this.handleSourceDetail("issue", url, corsHeaders);
+    }
+
+    if (
+      (path === "/repo-facts" && req.method === "GET") ||
+      (path === "/repo-facts/refresh" && req.method === "POST")
+    ) {
+      const roots = await this.repoFactsRoots(
+        url.searchParams.get("repo"),
+        url.searchParams.get("cwd"),
+      );
+      void this.repoFacts
+        .refresh(
+          roots,
+          req.method === "POST",
+          url.searchParams.get("sources") === "1",
+        )
+        .catch(() => {});
+      return Response.json(
+        {
+          repos: wireRepoFacts(this.repoFacts.snapshot(roots)),
+          headerPR: (await getPreferences()).headerFacts?.pr !== false,
+        },
+        { headers: corsHeaders },
+      );
+    }
+
     if (path === "/worktrees" && req.method === "GET") {
       return await this.handleWorktreeList(url, corsHeaders);
     }
 
     if (path === "/worktrees/counts" && req.method === "GET") {
       return await this.handleWorktreeCounts(url, corsHeaders);
+    }
+
+    if (path === "/worktrees/detail" && req.method === "GET") {
+      return await this.handleWorktreeDetail(url, corsHeaders);
     }
 
     if (path === "/worktrees/prune-candidates" && req.method === "GET") {
@@ -1575,9 +1732,25 @@ export class DaemonServer {
    * ({@link notePaneScanFailure}): a tmux restarted onto a different socket
    * would otherwise leave `/server-info` naming the dead one forever, which
    * flips every client guard into a false "different server" refusal.
+   *
+   * Concurrent callers share one probe. A failed probe can be slow (it waits on
+   * lsof), and two overlapping ones would race: the older failure could land
+   * after a newer success and put its error and pid back, which the cached
+   * socket would then keep serving to every later re-check.
    */
-  private async getServerSocketPath(): Promise<string | null> {
-    if (this.serverSocketPath) return this.serverSocketPath;
+  private getServerSocketPath(): Promise<string | null> {
+    if (this.serverSocketPath) return Promise.resolve(this.serverSocketPath);
+    if (!this.socketProbe) {
+      this.socketProbe = this.probeServerSocket().finally(() => {
+        this.socketProbe = null;
+      });
+    }
+    return this.socketProbe;
+  }
+
+  /** One `display-message` probe, recording its outcome. Only ever run through
+   *  {@link getServerSocketPath}, which keeps it to one at a time. */
+  private async probeServerSocket(): Promise<string | null> {
     try {
       const proc = Bun.spawn(
         tmuxArgv("display-message", "-p", "#{socket_path}"),
@@ -1592,9 +1765,14 @@ export class DaemonServer {
         this.serverSocketPath = out.trim() || null;
         if (this.serverSocketPath) this.socketError = null;
       } else {
+        const message = stderr.trim() || `tmux display-message exited ${code}`;
+        // Only a missing socket file spends the lsof pass; a refused
+        // connection is a dead server and returns null without spawning.
+        const orphanedServerPid = await findOrphanedTmuxServer(message);
         this.socketError = {
           attemptedSocket: attemptedTmuxSocketPath(),
-          message: stderr.trim() || `tmux display-message exited ${code}`,
+          message,
+          ...(orphanedServerPid !== null ? { orphanedServerPid } : {}),
         };
       }
     } catch (error) {
@@ -1702,6 +1880,50 @@ export class DaemonServer {
       if (session.mainRepoRoot) roots.add(session.mainRepoRoot);
     }
     return [...roots];
+  }
+
+  /** The same roots as `sessionRepoRoots(enrichSessions(...))`, read from the
+   *  git-info cache alone: every open TUI polls `/repo-facts` every 2s. */
+  private async cachedSessionRepoRoots(): Promise<string[]> {
+    const paneCache = this.getPaneCache();
+    const infos = await Promise.all(
+      this.sessionManager
+        .getSessions()
+        .map((session) =>
+          this.getGitInfo(this.effectiveCwd(session, paneCache)),
+        ),
+    );
+    return [...new Set(infos.flatMap((info) => info.mainRepoRoot ?? []))];
+  }
+
+  private async cachedMainRepoRoot(dir: string): Promise<string | null> {
+    const cached = this.repoFactsRootCache.get(dir);
+    if (cached && cached.expiresAt > Date.now()) return cached.root;
+    const root = await this.resolveMainRepoRoot(dir);
+    this.repoFactsRootCache.set(dir, {
+      root,
+      expiresAt: Date.now() + GIT_INFO_CACHE_TTL_MS,
+    });
+    return root;
+  }
+
+  /** `worktreeRepoRoots` for the polled facts endpoint. Resolutions may be up
+   *  to one git-info TTL old, which only delays a new repo's first facts. */
+  private async repoFactsRoots(
+    filter: string | null,
+    cwd: string | null,
+  ): Promise<string[]> {
+    if (filter) {
+      const resolved = await this.cachedMainRepoRoot(filter);
+      return resolved ? [resolved] : [];
+    }
+    const roots = await this.cachedSessionRepoRoots();
+    if (cwd) {
+      const resolved = await this.cachedMainRepoRoot(cwd);
+      const seen = new Set(roots.map(normalizePath));
+      if (resolved && !seen.has(normalizePath(resolved))) roots.push(resolved);
+    }
+    return roots;
   }
 
   /**
@@ -1817,7 +2039,8 @@ export class DaemonServer {
           count !== null &&
           normalizePath(count.repoRoot) !== normalizePath(this.homeDir),
       );
-      return Response.json({ repos }, { headers });
+      const response: WorktreeCountsResponse = { repos };
+      return Response.json(response, { headers });
     } catch (err) {
       return Response.json(
         { error: `Failed to count worktrees: ${errorMessage(err)}` },
@@ -1994,6 +2217,107 @@ export class DaemonServer {
     return this.issueListCache.answer(repoRoot, refresh, () =>
       listOpenIssues(repoRoot),
     );
+  }
+
+  /**
+   * `GET /prs/detail?repo=<path>&number=N` and `GET /issues/detail?...`: one
+   * PR's or issue's body (and for a PR, its checks by name and its size),
+   * for the Start view's preview.
+   *
+   * `repo` resolves to its main checkout the way `/prs?repo=` does, so a
+   * worktree path and its main checkout share one cache entry. A `gh`
+   * failure is `{ ok: false, error }` inside a 200, as on `/prs`: the
+   * preview shows it where the body would be. Only a malformed request is a
+   * 400.
+   */
+  private async handleSourceDetail(
+    kind: "pr" | "issue",
+    url: URL,
+    headers: Record<string, string>,
+  ): Promise<Response> {
+    const repo = url.searchParams.get("repo");
+    const raw = url.searchParams.get("number") ?? "";
+    const number = /^[1-9]\d{0,9}$/.test(raw) ? Number(raw) : NaN;
+    if (!repo || !Number.isSafeInteger(number)) {
+      return Response.json(
+        { error: "repo and a positive integer number are required" },
+        { status: 400, headers },
+      );
+    }
+    try {
+      const root = await this.resolveMainRepoRoot(repo);
+      if (!root) {
+        return Response.json(
+          { error: `not a git repository: ${repo}` },
+          { status: 400, headers },
+        );
+      }
+      const refresh = url.searchParams.get("refresh") === "1";
+      const key = `${root}#${number}`;
+      const run = this.detailGh;
+      const result =
+        kind === "pr"
+          ? await this.prDetailCache.answer(key, refresh, () =>
+              this.detailLimiter.run(() => readPRDetail(root, number, run)),
+            )
+          : await this.issueDetailCache.answer(key, refresh, () =>
+              this.detailLimiter.run(() => readIssueDetail(root, number, run)),
+            );
+      const body: DetailAnswer<PRDetail | IssueDetail> = result.ok
+        ? { ok: true, detail: result.value }
+        : { ok: false, error: result.error };
+      return Response.json(body, { headers });
+    } catch (err) {
+      return Response.json(
+        { error: `Failed to read ${kind} detail: ${errorMessage(err)}` },
+        { status: 500, headers },
+      );
+    }
+  }
+
+  /**
+   * `GET /worktrees/detail?path=<abs>`: one worktree's uncommitted changes
+   * and recent commits, for the Worktrees view's preview.
+   *
+   * The path must be a worktree its own repo has registered (compared by
+   * realpath), or the request is refused: this runs git in whatever
+   * directory it is handed, and the panel only ever asks about rows the
+   * listing gave it. Local only, so it is not cached.
+   */
+  private async handleWorktreeDetail(
+    url: URL,
+    headers: Record<string, string>,
+  ): Promise<Response> {
+    const path = url.searchParams.get("path");
+    if (!path || !path.startsWith("/")) {
+      return Response.json(
+        { error: "an absolute path is required" },
+        { status: 400, headers },
+      );
+    }
+    try {
+      const root = await this.resolveMainRepoRoot(path);
+      const wanted = normalizePath(path);
+      const registered = root
+        ? (await listWorktrees(root)).some(
+            (entry) => !entry.bare && normalizePath(entry.path) === wanted,
+          )
+        : false;
+      if (!registered) {
+        return Response.json(
+          { error: `not a registered worktree: ${path}` },
+          { status: 400, headers },
+        );
+      }
+      return Response.json(await readWorktreeDetail(wanted, this.detailGit), {
+        headers,
+      });
+    } catch (err) {
+      return Response.json(
+        { error: `Failed to read worktree: ${errorMessage(err)}` },
+        { status: 500, headers },
+      );
+    }
   }
 
   private async handlePruneCandidates(
@@ -2420,6 +2744,19 @@ export class DaemonServer {
     const session = this.resolveSession(paneId);
     const sessionId = session?.id ?? null;
 
+    if (sessionId !== null) {
+      const keepScrollTop =
+        this.lastSidebarState.selectedSessionId === sessionId &&
+        this.lastSidebarState.scrollTop !== undefined;
+      this.lastSidebarState = {
+        selectedSessionId: sessionId,
+        selectedHeaderKey: null,
+        ...(keepScrollTop
+          ? { scrollTop: this.lastSidebarState.scrollTop }
+          : {}),
+      };
+    }
+
     // Mark session as seen when user switches to its pane
     if (session?.attentionState) {
       this.attentionTracker.markSeen(session.id, false);
@@ -2572,10 +2909,30 @@ export class DaemonServer {
         ? body.selectedHeaderKey
         : null;
     const version = typeof body.version === "number" ? body.version : undefined;
+    const senderId =
+      typeof body.senderId === "string" ? body.senderId : undefined;
+    const scrollTop =
+      typeof body.scrollTop === "number" && Number.isFinite(body.scrollTop)
+        ? body.scrollTop
+        : undefined;
+
+    if (senderId !== undefined && version !== undefined) {
+      const prevVersion = this.sidebarSenderVersions.get(senderId) ?? 0;
+      if (version <= prevVersion) {
+        return Response.json({ success: true, ignored: true }, { headers });
+      }
+      this.sidebarSenderVersions.delete(senderId);
+      this.sidebarSenderVersions.set(senderId, version);
+      if (this.sidebarSenderVersions.size > DaemonServer.MAX_SIDEBAR_SENDERS) {
+        const oldest = this.sidebarSenderVersions.keys().next().value;
+        if (oldest !== undefined) this.sidebarSenderVersions.delete(oldest);
+      }
+    }
 
     this.lastSidebarState = {
       selectedSessionId,
       selectedHeaderKey,
+      ...(scrollTop !== undefined ? { scrollTop } : {}),
     };
 
     this.broadcastEvent({
@@ -2583,7 +2940,9 @@ export class DaemonServer {
       timestamp: new Date().toISOString(),
       selectedSessionId,
       selectedHeaderKey,
+      ...(scrollTop !== undefined ? { scrollTop } : {}),
       version,
+      senderId,
     });
 
     return Response.json({ success: true }, { headers });
@@ -3446,7 +3805,8 @@ export class DaemonServer {
       );
     }
 
-    if (target.status === "waiting") {
+    const targetStatus = this.sessionManager.getStatus(target);
+    if (targetStatus === "waiting") {
       return Response.json(
         {
           error:
@@ -3461,7 +3821,7 @@ export class DaemonServer {
     }
 
     const queueArgs = { source, target, text, truncated, from, to, headers };
-    if (target.status === "working") {
+    if (targetStatus === "working") {
       return this.queueHandoff(queueArgs);
     }
 
@@ -3544,7 +3904,11 @@ export class DaemonServer {
     // The live status, not the snapshot this handoff was resolved against:
     // the caller can reach here from the idle path too, when the target
     // turned over mid-request.
-    const status = this.sessionManager.getSession(target.id)?.status ?? "busy";
+    const liveTarget = this.sessionManager.getSession(target.id);
+    const status = liveTarget ? this.sessionManager.getStatus(liveTarget) : "busy";
+    if (liveTarget?.status === "idle" && status === "working") {
+      this.nativeBusyHandoffs.add(target.id);
+    }
     console.log(
       `handoff: queued ${source.id} -> ${target.id} (target is ${status})` +
         (replaced
@@ -3661,20 +4025,44 @@ export class DaemonServer {
         error: `Session ${target.id} has no tmux pane to deliver into`,
       };
     }
-    if (target.status !== "idle") {
-      return {
-        ok: false,
+    const pane = target.tmuxPane;
+    const pid = target.pid;
+    const nativeSessionId = target.nativeSessionId;
+    const readBlock = () => {
+      const current = this.sessionManager.getSession(target.id);
+      if (!current || current.tmuxPane !== pane || current.pid !== pid ||
+          current.nativeSessionId !== nativeSessionId) {
+        return {
+          ok: false as const,
+          code: 409,
+          reason: "target-changed",
+          error: `Session ${target.id} moved during handoff delivery`,
+        };
+      }
+      if (isAmbiguousWait(current)) {
+        return {
+          ok: false as const,
+          code: 409,
+          reason: "ambiguous-wait",
+          error: AMBIGUOUS_WAIT_ERROR,
+        };
+      }
+      const status = this.sessionManager.getStatus(current);
+      return status === "idle" ? null : {
+        ok: false as const,
         code: 409,
-        reason: target.status === "waiting" ? "target-waiting" : "target-busy",
-        error: `Session ${target.id} is ${target.status}; a handoff is only ever delivered into an idle composer`,
+        reason: status === "waiting" ? "target-waiting" : "target-busy",
+        error: `Session ${target.id} is ${status}; a handoff is only ever delivered into an idle composer`,
       };
-    }
+    };
+    const initialBlock = readBlock();
+    if (initialBlock) return initialBlock;
 
     // Fail CLOSED: the reconciler keeps a dead agent's session idle with its
     // pane still bound, so a handoff pasted after the agent exited would run
     // a peer's prose as shell commands.
     const { live, foreground } = await checkForegroundLiveness(
-      target.tmuxPane,
+      pane,
       this.paneSendDeps.getPaneCommand ?? getPaneCurrentCommand,
     );
     if (!live) {
@@ -3692,15 +4080,8 @@ export class DaemonServer {
     // while we asked, and pasting into a composer mid-turn is the one thing
     // the whole guard stack exists to prevent. `target-busy` is what the
     // caller turns into a queue.
-    const current = this.sessionManager.getSession(target.id) ?? target;
-    if (current.status !== "idle") {
-      return {
-        ok: false,
-        code: 409,
-        reason: current.status === "waiting" ? "target-waiting" : "target-busy",
-        error: `Session ${target.id} is ${current.status}; a handoff is only ever delivered into an idle composer`,
-      };
-    }
+    const liveBlock = readBlock();
+    if (liveBlock) return liveBlock;
 
     // Run on the FINAL composed text. The header makes a leading `/` or `!`
     // impossible, so the defuse below is provably a no-op today — but the
@@ -3753,14 +4134,14 @@ export class DaemonServer {
       const capture = this.paneSendDeps.capturePane ?? capturePane;
       let paneText: string;
       try {
-        paneText = await capture(target.tmuxPane, 50);
+        paneText = await capture(pane, 50);
       } catch {
         paneText = "";
       }
-      if (
-        paneText &&
-        !showsIdleClaudeComposer(paneText, agentDef.readyPattern)
-      ) {
+      const readyBlock = readBlock();
+      if (readyBlock) return readyBlock;
+      if ((paneText || this.nativeBusyHandoffs.has(target.id)) &&
+          !showsIdleClaudeComposer(paneText, agentDef.readyPattern)) {
         return {
           ok: false,
           code: 409,
@@ -3771,7 +4152,7 @@ export class DaemonServer {
     }
 
     const sent = await this.paneSendDeps.sendPromptToPane(
-      target.tmuxPane,
+      pane,
       defuseLeadingTrigger(text),
       true,
     );
@@ -3792,7 +4173,10 @@ export class DaemonServer {
    */
   private async onSessionChangeForHandoff(event: SessionEvent): Promise<void> {
     if (event.type === "removed") {
-      if (event.sessionId) this.handoffQueue.drop(event.sessionId);
+      if (event.sessionId) {
+        this.nativeBusyHandoffs.delete(event.sessionId);
+        this.handoffQueue.drop(event.sessionId);
+      }
       return;
     }
     const session = event.session;
@@ -3801,6 +4185,10 @@ export class DaemonServer {
     // and the queued handoff is still owed a delivery when it comes out.
     if (!session || session.status !== "idle") return;
     if (!this.handoffQueue.peek(session.id)) return;
+    if (this.sessionManager.getStatus(session) === "working") {
+      this.nativeBusyHandoffs.add(session.id);
+      return;
+    }
     await this.deliverQueuedHandoff(session.id);
   }
 
@@ -3825,7 +4213,7 @@ export class DaemonServer {
    */
   private async deliverQueuedHandoff(sessionId: string): Promise<void> {
     const session = this.sessionManager.getSession(sessionId);
-    if (!session || session.status !== "idle") return;
+    if (!session || this.sessionManager.getStatus(session) !== "idle") return;
     const record = this.handoffQueue.take(sessionId);
     if (!record) return;
 
@@ -3833,6 +4221,7 @@ export class DaemonServer {
       this.deliverHandoff(session, record.text),
     );
     if (result.ok) {
+      if (!this.handoffQueue.peek(sessionId)) this.nativeBusyHandoffs.delete(sessionId);
       console.log(
         `handoff: delivered queued handoff ${record.fromSessionId} -> ${sessionId} on idle`,
       );
@@ -3845,6 +4234,9 @@ export class DaemonServer {
       const requeued =
         attempts < MAX_HANDOFF_ATTEMPTS &&
         this.handoffQueue.requeue({ ...record, attempts });
+      if (!requeued && !this.handoffQueue.peek(sessionId)) {
+        this.nativeBusyHandoffs.delete(sessionId);
+      }
       console.log(
         requeued
           ? `handoff: re-queued ${record.fromSessionId} -> ${sessionId} after a transient failure ` +
@@ -3853,6 +4245,7 @@ export class DaemonServer {
               `after ${attempts} attempt(s): ${result.error}`,
       );
     } else {
+      if (!this.handoffQueue.peek(sessionId)) this.nativeBusyHandoffs.delete(sessionId);
       console.log(
         `handoff: dropped queued handoff ${record.fromSessionId} -> ${sessionId}: ${result.error}`,
       );
@@ -4065,7 +4458,7 @@ export class DaemonServer {
         if (!isVisibleNow && wasVisible) {
           // Pane lost — demote from visible
           this.visibleSessions.delete(session.id);
-          this.lastPaneSummary.delete(session.id);
+          this.lastPaneEnrichment.delete(session.id);
           return {
             type: "session_removed",
             timestamp,
@@ -4080,7 +4473,7 @@ export class DaemonServer {
         const sessionId = event.sessionId!;
         if (this.visibleSessions.has(sessionId)) {
           this.visibleSessions.delete(sessionId);
-          this.lastPaneSummary.delete(sessionId);
+          this.lastPaneEnrichment.delete(sessionId);
           return {
             type: "session_removed",
             timestamp,

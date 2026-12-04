@@ -1035,6 +1035,7 @@ export const BUILTIN_AGENTS: AgentDef[] = [
         /^codex$/,
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
       ],
+      cwdBasenameIsEmpty: true,
     },
   },
   {

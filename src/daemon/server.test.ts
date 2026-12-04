@@ -47,13 +47,14 @@ import {
   invocationEventToSSE,
 } from "./server";
 import type { InvocationRecord } from "./invocation-manager";
+import { RepoFactsCache } from "./repo-facts";
 import type { PRListResponse } from "./pr-list";
 import type { IssueListResponse } from "./issue-list";
 import { SessionManager } from "./sessions";
 import type { SessionEvent } from "./sessions";
 import type { SSEEvent, DaemonHealth } from "../types";
 import { BUILTIN_AGENTS, type AgentDef } from "../lib/agents";
-import { BUILD_IDENTITY } from "../lib/build-identity";
+import { BUILD_IDENTITY, type PublishedBuild } from "../lib/build-identity";
 import type { SpawnableAgent } from "../lib/spawnable-agents";
 import type { Session, TmuxPane, EnrichedSession } from "../types/session";
 import { AttentionTracker } from "./attention-tracker";
@@ -87,6 +88,8 @@ import { MAX_SPAWN_PROMPT_BYTES } from "./spawn-command";
  * Avoids starting the HTTP server (no port binding needed).
  */
 type ServerInternals = {
+  /** Stubbed to stand in for a daemon whose binary was uninstalled. */
+  publishedBuild: () => PublishedBuild;
   sessionEventToSSE(event: SessionEvent): Promise<SSEEvent | null>;
   enrichSession(session: Session): Promise<EnrichedSession>;
   sweepBranchPRs(): void;
@@ -107,10 +110,11 @@ type ServerInternals = {
   visibleSessions: Set<string>;
   /** Exposed so a test can read what was last put on the wire for a session,
    *  which is the invariant the three writers of this map all keep. */
-  lastPaneSummary: Map<string, string | null>;
+  lastPaneEnrichment: Map<string, string>;
   lastSidebarState: {
     selectedSessionId: string | null;
     selectedHeaderKey: string | null;
+    scrollTop?: number;
   };
   handleGetSessions(
     url: URL,
@@ -847,7 +851,7 @@ describe("DaemonServer", () => {
       // the assertions see is about this handler alone.
       await Bun.sleep(50);
       events.length = 0;
-      internals.lastPaneSummary.delete("match");
+      internals.lastPaneEnrichment.delete("match");
 
       // The removal lands inside the await, exactly where the pre-await
       // visibility check cannot see it.
@@ -869,7 +873,7 @@ describe("DaemonServer", () => {
       // for it either: the sync iterates visible sessions only, so nothing
       // would ever reap it.
       expect(events).toEqual([]);
-      expect(internals.lastPaneSummary.has("match")).toBe(false);
+      expect(internals.lastPaneEnrichment.has("match")).toBe(false);
       spy.mockRestore();
     });
   });
@@ -2515,9 +2519,119 @@ describe("DaemonServer", () => {
       const session = manager.getSession("s1")!;
       expect(session.attentionState).toBeNull();
     });
+
+    it("includes client-session-changed[50] in ACTIVE_PANE_HOOKS and guards focus hook with positive invariants", () => {
+      expect(
+        (DaemonServer as unknown as { ACTIVE_PANE_HOOKS: readonly string[] })
+          .ACTIVE_PANE_HOOKS,
+      ).toContain("client-session-changed[50]");
+
+      const { internals } = createServer();
+      const origSpawn = Bun.spawn;
+      const calls: string[][] = [];
+      Bun.spawn = ((argv: string[]) => {
+        calls.push([...argv]);
+        return { exited: Promise.resolve(0) };
+      }) as unknown as typeof Bun.spawn;
+      try {
+        (
+          internals as unknown as { installPaneFocusHook: () => void }
+        ).installPaneFocusHook();
+      } finally {
+        Bun.spawn = origSpawn;
+      }
+
+      expect(calls).toHaveLength(3);
+      for (const argv of calls) {
+        const hookCmd = argv.at(-1) ?? "";
+        expect(hookCmd).toContain('[ -n "#{session_attached}" ]');
+        expect(hookCmd).toContain('[ "#{session_attached}" != "0" ]');
+        expect(hookCmd).toContain('[ "#{window_active}" = "1" ]');
+        expect(hookCmd).toContain('[ "#{pane_active}" = "1" ]');
+        expect(hookCmd).toEndWith("|| true'");
+      }
+    });
+
+    it("updates lastSidebarState when active pane resolves to a session", async () => {
+      const { manager, internals } = createServer();
+      manager.createSession(
+        "s1",
+        "/Users/test/.claude/projects/-Users-test-proj/s1.jsonl",
+      );
+      manager.setTmuxPane("s1", "%10");
+
+      await postActivePane(internals, "%10");
+
+      expect(internals.lastSidebarState).toEqual({
+        selectedSessionId: "s1",
+        selectedHeaderKey: null,
+      });
+    });
   });
 
   describe("handleSidebarStateUpdate", () => {
+    it("relays senderId and version in broadcastEvent", async () => {
+      const { internals } = createServer();
+      const broadcastEvents: unknown[] = [];
+      (
+        internals as unknown as { broadcastEvent: (e: unknown) => void }
+      ).broadcastEvent = (e) => broadcastEvents.push(e);
+
+      const req = new Request("http://localhost/sidebar-state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          selectedSessionId: "s1",
+          selectedHeaderKey: null,
+          version: 2,
+          senderId: "sidebar-instance-abc",
+        }),
+      });
+
+      await internals.handleSidebarStateUpdate(req, {});
+
+      expect(broadcastEvents).toHaveLength(1);
+      expect(broadcastEvents[0]).toMatchObject({
+        type: "sidebar_state",
+        selectedSessionId: "s1",
+        selectedHeaderKey: null,
+        version: 2,
+        senderId: "sidebar-instance-abc",
+      });
+    });
+
+    it("caches and broadcasts numeric scrollTop when provided", async () => {
+      const { internals } = createServer();
+      const broadcastEvents: unknown[] = [];
+      (
+        internals as unknown as { broadcastEvent: (e: unknown) => void }
+      ).broadcastEvent = (e) => broadcastEvents.push(e);
+
+      const req = new Request("http://localhost/sidebar-state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          selectedSessionId: "s1",
+          selectedHeaderKey: null,
+          scrollTop: 18,
+          version: 3,
+          senderId: "sidebar-1",
+        }),
+      });
+
+      await internals.handleSidebarStateUpdate(req, {});
+
+      expect(internals.lastSidebarState).toEqual({
+        selectedSessionId: "s1",
+        selectedHeaderKey: null,
+        scrollTop: 18,
+      });
+      expect(broadcastEvents[0]).toMatchObject({
+        type: "sidebar_state",
+        selectedSessionId: "s1",
+        scrollTop: 18,
+      });
+    });
     it("should cache state and return success", async () => {
       const { internals } = createServer();
       const req = new Request("http://localhost/sidebar-state", {
@@ -2626,6 +2740,61 @@ describe("DaemonServer", () => {
       await internals.handleSidebarStateUpdate(req, {});
 
       expect(internals.lastSidebarState.selectedHeaderKey).toBeNull();
+    });
+
+    it("ignores out-of-order lower versions from the same senderId while accepting independent senders", async () => {
+      const { internals } = createServer();
+      const broadcastEvents: unknown[] = [];
+      (
+        internals as unknown as { broadcastEvent: (e: unknown) => void }
+      ).broadcastEvent = (e) => broadcastEvents.push(e);
+
+      const post = (body: Record<string, unknown>) =>
+        internals.handleSidebarStateUpdate(
+          new Request("http://localhost/sidebar-state", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+          {},
+        );
+
+      await post({
+        selectedSessionId: "s2",
+        selectedHeaderKey: null,
+        scrollTop: 12,
+        version: 5,
+        senderId: "sidebar-a",
+      });
+      // Delayed older request from same sender arrives out of order -> ignored
+      await post({
+        selectedSessionId: "s1",
+        selectedHeaderKey: null,
+        scrollTop: 0,
+        version: 4,
+        senderId: "sidebar-a",
+      });
+      expect(internals.lastSidebarState).toEqual({
+        selectedSessionId: "s2",
+        selectedHeaderKey: null,
+        scrollTop: 12,
+      });
+      expect(broadcastEvents).toHaveLength(1);
+
+      // Independent sender with lower version counter is still accepted
+      await post({
+        selectedSessionId: "s3",
+        selectedHeaderKey: null,
+        scrollTop: 6,
+        version: 1,
+        senderId: "sidebar-b",
+      });
+      expect(internals.lastSidebarState).toEqual({
+        selectedSessionId: "s3",
+        selectedHeaderKey: null,
+        scrollTop: 6,
+      });
+      expect(broadcastEvents).toHaveLength(2);
     });
   });
 
@@ -3342,6 +3511,126 @@ describe("getServerSocketPath and /server-info", () => {
     }
   });
 
+  it("names the orphaned tmux server when the socket file is gone but the server is not", async () => {
+    // The display-message probe fails with ENOENT, then lsof (the second spawn)
+    // finds a tmux process still bound to that path: the server is alive and
+    // recoverable, which a plain "unreachable" would hide.
+    const { internals } = createServer();
+    const { state, restore } = withSpawnQueue([
+      {
+        code: 1,
+        out: "",
+        err: "error connecting to /tmp/tmux-501/work (No such file or directory)\n",
+      },
+      { code: 0, out: "p4242\nf5\nn/tmp/tmux-501/work\n" },
+    ]);
+    try {
+      const data = (await (
+        await internals.handleRequest(
+          new Request("http://localhost/server-info"),
+        )
+      ).json()) as {
+        socketError: { message: string; orphanedServerPid?: number } | null;
+      };
+      expect(state.calls).toBe(2);
+      expect(data.socketError?.orphanedServerPid).toBe(4242);
+    } finally {
+      restore();
+    }
+  });
+
+  it("never lets a slow failed probe overwrite a newer success", async () => {
+    // Probe A fails on a missing socket and then waits on lsof. A second
+    // /server-info arrives meanwhile. Were it to probe on its own, its success
+    // would cache the socket, and A's late lsof answer would then put the
+    // error and pid back for every later (cached) re-check to keep serving.
+    const { internals } = createServer();
+    const original = Bun.spawn;
+    let releaseLsof!: () => void;
+    const lsofGate = new Promise<void>((resolve) => (releaseLsof = resolve));
+    const outcomes: Array<{
+      code: number;
+      out: string;
+      err?: string;
+      gate?: Promise<void>;
+    }> = [
+      {
+        code: 1,
+        out: "",
+        err: "error connecting to /tmp/tmux-501/work (No such file or directory)\n",
+      },
+      { code: 0, out: "p4242\nf5\nn/tmp/tmux-501/work\n", gate: lsofGate },
+      { code: 0, out: "/tmp/tmux-501/work\n" },
+    ];
+    let calls = 0;
+    Bun.spawn = ((..._args: unknown[]) => {
+      calls++;
+      const next = outcomes.shift() ?? { code: 0, out: "" };
+      const exited = (next.gate ?? Promise.resolve()).then(() => next.code);
+      return {
+        exited,
+        stdout: new Blob([next.out]).stream(),
+        stderr: new Blob([next.err ?? ""]).stream(),
+      };
+    }) as unknown as typeof Bun.spawn;
+    type Info = {
+      socketPath: string | null;
+      socketError: { orphanedServerPid?: number } | null;
+    };
+    const serverInfo = async () =>
+      (await (
+        await internals.handleRequest(
+          new Request("http://localhost/server-info"),
+        )
+      ).json()) as Info;
+    try {
+      const first = serverInfo();
+      // Wait until A is parked on lsof (its second spawn).
+      for (let i = 0; i < 100 && calls < 2; i++) await Bun.sleep(1);
+      expect(calls).toBe(2);
+      const second = serverInfo();
+      await Bun.sleep(5);
+      releaseLsof();
+      const answers = await Promise.all([first, second]);
+      // The next re-check finds no stale error beside a live socket: it
+      // probes afresh, and its success clears the error.
+      const later = await serverInfo();
+      expect(later.socketPath).toBe("/tmp/tmux-501/work");
+      expect(later.socketError).toBe(null);
+      // Both early callers got the one probe's answer, the orphaned server.
+      for (const info of answers) {
+        expect(info.socketPath).toBe(null);
+        expect(info.socketError?.orphanedServerPid).toBe(4242);
+      }
+      expect(calls).toBe(3);
+    } finally {
+      Bun.spawn = original;
+    }
+  });
+
+  it("omits orphanedServerPid when nothing still holds the missing socket", async () => {
+    const { internals } = createServer();
+    const { restore } = withSpawnQueue([
+      {
+        code: 1,
+        out: "",
+        err: "error connecting to /tmp/tmux-501/work (No such file or directory)\n",
+      },
+      { code: 1, out: "" },
+    ]);
+    try {
+      const data = (await (
+        await internals.handleRequest(
+          new Request("http://localhost/server-info"),
+        )
+      ).json()) as { socketError: Record<string, unknown> | null };
+      expect(data.socketError).not.toBe(null);
+      expect("orphanedServerPid" in data.socketError!).toBe(false);
+    } finally {
+      restore();
+    }
+  });
+
   it("serves socketError: null on a healthy daemon", async () => {
     const { internals } = createServer();
     const { restore } = withSpawnQueue([{ code: 0, out: "/tmp/ok-sock\n" }]);
@@ -3393,6 +3682,43 @@ describe("getServerSocketPath and /server-info", () => {
       expect(data.build).toEqual(BUILD_IDENTITY);
       // Nothing invoked, nothing handed off: the CLI may replace this daemon.
       expect(data.busy).toEqual({ invocations: 0, handoffs: 0 });
+    } finally {
+      restore();
+    }
+  });
+
+  it("publishes build: null on GET /server-info once its own binary is gone", async () => {
+    // What lets any older CLI replace a newer daemon whose install was
+    // removed (a downgrade): every shipped CLI reads a missing build as
+    // outdated. `busy` is still there, so a busy orphan is still kept.
+    const { internals } = createServer();
+    internals.publishedBuild = () => ({
+      build: null,
+      orphanedBuild: BUILD_IDENTITY,
+    });
+    const { restore } = withSpawnQueue([{ code: 0, out: "/tmp/sock\n" }]);
+    try {
+      const res = await internals.handleRequest(
+        new Request("http://localhost/server-info"),
+      );
+      const data = (await res.json()) as Record<string, unknown>;
+      expect(data.build).toBeNull();
+      expect(data.orphanedBuild).toEqual(BUILD_IDENTITY);
+      expect(data.busy).toEqual({ invocations: 0, handoffs: 0 });
+    } finally {
+      restore();
+    }
+  });
+
+  it("omits orphanedBuild while its binary is there", async () => {
+    const { internals } = createServer();
+    const { restore } = withSpawnQueue([{ code: 0, out: "/tmp/sock\n" }]);
+    try {
+      const res = await internals.handleRequest(
+        new Request("http://localhost/server-info"),
+      );
+      const data = (await res.json()) as Record<string, unknown>;
+      expect("orphanedBuild" in data).toBe(false);
     } finally {
       restore();
     }
@@ -9322,6 +9648,77 @@ describe("GET /prs", () => {
     if (root) rmSync(root, { recursive: true, force: true });
   });
 
+  it("serves repo-fact snapshots without waiting on GitHub and accepts on-demand refresh", async () => {
+    const repo = makeRepo();
+    const { server, internals } = createServer();
+    let now = 0;
+    const calls: string[] = [];
+    const cache = new RepoFactsCache({
+      roots: async () => [repo],
+      headerPR: async () => true,
+      now: () => now,
+      local: async (root) => {
+        calls.push(root);
+        return { repoRoot: root, repoName: "repo", worktrees: [] };
+      },
+      prs: async () => ({ ok: false, error: "no login" }),
+      issues: async () => ({ ok: false, error: "no login" }),
+    });
+    (server as unknown as { repoFacts: RepoFactsCache }).repoFacts = cache;
+    const url = `http://127.0.0.1:2269/repo-facts?cwd=${encodeURIComponent(repo)}`;
+    const response = await internals.handleRequest(new Request(url));
+    expect(response.status).toBe(200);
+    const first = (await response.json()) as { repos: { repoRoot: string }[] };
+    expect(first.repos[0]?.repoRoot).toBe(repo);
+    await cache.refresh([repo]);
+    const settled = await internals.handleRequest(new Request(url));
+    expect(
+      ((await settled.json()) as { repos: unknown[] }).repos[0],
+    ).toMatchObject({ worktrees: { value: { worktrees: [] } } });
+    now = 3_000;
+    await internals.handleRequest(
+      new Request(url.replace("/repo-facts?", "/repo-facts/refresh?"), {
+        method: "POST",
+      }),
+    );
+    await cache.refresh([repo]);
+    expect(calls).toEqual([repo, repo]);
+    expect(cache.snapshot([repo])[0]?.prs).toBeUndefined();
+  });
+
+  it("resolves a polling caller's cwd once per git-info TTL", async () => {
+    const repo = makeRepo();
+    const { server, internals } = createServer();
+    const target = server as unknown as {
+      repoFacts: RepoFactsCache;
+      resolveMainRepoRoot: (dir: string) => Promise<string | null>;
+    };
+    target.repoFacts = new RepoFactsCache({
+      roots: async () => [],
+      headerPR: async () => false,
+      local: async (root) => ({
+        repoRoot: root,
+        repoName: "repo",
+        worktrees: [],
+      }),
+      prs: async () => ({ ok: false, error: "no login" }),
+      issues: async () => ({ ok: false, error: "no login" }),
+    });
+    const resolve = target.resolveMainRepoRoot.bind(server);
+    let resolutions = 0;
+    target.resolveMainRepoRoot = (dir) => {
+      resolutions++;
+      return resolve(dir);
+    };
+    const url = `http://127.0.0.1:2269/repo-facts?cwd=${encodeURIComponent(repo)}`;
+    for (let i = 0; i < 3; i++) {
+      const response = await internals.handleRequest(new Request(url));
+      const body = (await response.json()) as { repos: { repoRoot: string }[] };
+      expect(body.repos.map((r) => r.repoRoot)).toEqual([repo]);
+    }
+    expect(resolutions).toBe(1);
+  });
+
   it("answers with the repo's open PRs, flattened", async () => {
     const repo = makeRepo();
     const { internals } = createServer();
@@ -9966,7 +10363,7 @@ describe("syncPaneSummaries", () => {
         }),
       );
     };
-    return { server, events, setTitle, manager, internals };
+    return { server, events, setTitle, manager, internals, cache };
   }
 
   const drain = () => new Promise((r) => setTimeout(r, 50));
@@ -10005,6 +10402,33 @@ describe("syncPaneSummaries", () => {
 
     expect(events).toHaveLength(1);
     expect(events[0].type).toBe("session_updated");
+  });
+
+  it("broadcasts linked window renumbering and preserves a manual title's case", async () => {
+    const { server, events, cache } = await setup("✳ Draft title");
+    const pane = cache.get("%1")!;
+    cache.set("%1", {
+      ...pane,
+      displayName: "\x1b[31mFix OAuth\x1b[0m",
+      locations: [{ target: "linked:3.0", sessionName: "linked", windowIndex: 3 }],
+    });
+    server.syncPaneSummaries();
+
+    cache.set("%1", {
+      ...cache.get("%1")!,
+      locations: [{ target: "linked:2.0", sessionName: "linked", windowIndex: 2 }],
+    });
+    server.syncPaneSummaries();
+    server.syncPaneSummaries();
+    await settle(events, 1);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      type: "session_updated",
+      session: {
+        summary: "Fix OAuth",
+        tmuxLocations: [{ target: "linked:2.0", sessionName: "linked", windowIndex: 2 }],
+      },
+    });
   });
 
   it("broadcasts once when the status and the title change together", async () => {
@@ -10154,7 +10578,7 @@ describe("syncPaneSummaries", () => {
     // Skipping the bookkeeping is the point, not a compromise: the recorded
     // value still says "✳ One", so the next sync that HAS someone to tell
     // ships the whole accumulated change in one broadcast.
-    expect(internals.lastPaneSummary.get("claude_pane1")).toBe("One");
+    expect(internals.lastPaneEnrichment.get("claude_pane1")).toContain('"One"');
 
     internals.sseClients.set("client-0", {
       id: "client-0",
@@ -10163,6 +10587,6 @@ describe("syncPaneSummaries", () => {
     server.syncPaneSummaries();
     await settle(events, 1);
     expect(events).toHaveLength(1);
-    expect(internals.lastPaneSummary.get("claude_pane1")).toBe("Three");
+    expect(internals.lastPaneEnrichment.get("claude_pane1")).toContain('"Three"');
   });
 });

@@ -4,6 +4,7 @@ import {
   mkdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
   utimesSync,
 } from "fs";
@@ -13,9 +14,13 @@ import {
   BUILD_IDENTITY,
   IS_TRANSIENT_SOURCE_RUN,
   classifyDaemonBuild,
+  compareSemver,
   computeBuildIdentity,
+  executedFile,
   isTransientSourceRun,
+  ownPublishedBuild,
   parseBuildIdentity,
+  publishBuild,
   type BuildIdentity,
 } from "./build-identity";
 
@@ -172,6 +177,21 @@ describe("classifyDaemonBuild", () => {
     ).toBe("foreign");
   });
 
+  it("a release candidate is replaced by a newer rc and by the stable, never the reverse", () => {
+    const verdict = (daemon: string, ours: string) =>
+      classifyDaemonBuild(
+        { version: daemon, artifact: "/elsewhere", stamp: "1:1" },
+        { ...cli, version: ours },
+      );
+    expect(verdict("1.5.0-rc.1", "1.5.0-rc.2")).toBe("outdated");
+    expect(verdict("1.5.0-rc.9", "1.5.0-rc.10")).toBe("outdated");
+    expect(verdict("1.5.0-rc.2", "1.5.0")).toBe("outdated");
+    expect(verdict("1.4.8", "1.5.0-rc.1")).toBe("outdated");
+    expect(verdict("1.5.0-rc.2", "1.5.0-rc.1")).toBe("foreign");
+    expect(verdict("1.5.0", "1.5.0-rc.2")).toBe("foreign");
+    expect(verdict("1.5.0-rc.1", "1.4.8")).toBe("foreign");
+  });
+
   it("same version, different artifact is foreign (left alone)", () => {
     expect(classifyDaemonBuild({ ...cli, artifact: "/elsewhere" }, cli)).toBe(
       "foreign",
@@ -193,6 +213,62 @@ describe("classifyDaemonBuild", () => {
 
   it("identical identity is current", () => {
     expect(classifyDaemonBuild({ ...cli }, cli)).toBe("current");
+  });
+});
+
+describe("compareSemver", () => {
+  it("orders releases and prereleases by semver precedence", () => {
+    const ascending = [
+      "1.4.7",
+      "1.4.10",
+      "1.5.0-alpha",
+      "1.5.0-alpha.1",
+      "1.5.0-alpha.beta",
+      "1.5.0-rc",
+      "1.5.0-rc.1",
+      "1.5.0-rc.2",
+      "1.5.0-rc.9",
+      "1.5.0-rc.10",
+      "1.5.0",
+      "1.5.1-rc.1",
+      "2.0.0",
+    ];
+    // Every pair, so a comparator that is only right for neighbours fails.
+    for (const [i, a] of ascending.entries()) {
+      for (const [j, b] of ascending.entries()) {
+        const cmp = compareSemver(a, b);
+        expect([a, b, cmp === null ? null : Math.sign(cmp)]).toEqual([
+          a,
+          b,
+          Math.sign(i - j),
+        ]);
+      }
+    }
+  });
+
+  it("accepts a leading v and ignores build metadata", () => {
+    expect(compareSemver("v1.5.0-rc.1", "1.5.0-rc.1")).toBe(0);
+    expect(compareSemver("1.5.0+001", "1.5.0")).toBe(0);
+    expect(compareSemver("1.5.0-01a", "1.5.0")).toBeLessThan(0);
+  });
+
+  it("is null when either side is not a semver", () => {
+    for (const bad of [
+      "",
+      "1.5",
+      "1.5.0.1",
+      "1.5.0-",
+      "1.5.0-rc.",
+      "1.5.0rc1",
+      "latest",
+      "01.5.0",
+      "1.5.0-01",
+      "1.5.0-rc.01",
+      "1.5.0+build..id",
+    ]) {
+      expect(compareSemver(bad, "1.5.0")).toBeNull();
+      expect(compareSemver("1.5.0", bad)).toBeNull();
+    }
   });
 });
 
@@ -270,5 +346,75 @@ describe("isTransientSourceRun", () => {
 
   it("IS_TRANSIENT_SOURCE_RUN is a boolean computed at import", () => {
     expect(typeof IS_TRANSIENT_SOURCE_RUN).toBe("boolean");
+  });
+});
+
+describe("executedFile", () => {
+  it("compiled binary: the binary's realpath, through a symlink", () => {
+    const bin = file(join(dir, "Cellar", "1.5.0", "ccmux"), "binary!", 1);
+    const link = join(dir, "ccmux");
+    symlinkSync(bin, link);
+    expect(
+      executedFile({
+        execPath: link,
+        argv1: "/$bunfs/root/ccmux",
+        version: "1.5.0",
+      }),
+    ).toBe(bin);
+  });
+
+  it("bun <script>: the script itself, not the checkout root the artifact names", () => {
+    const dist = file(join(dir, "dist", "index.js"), "bundled", 1);
+    const inputs = {
+      execPath: "/usr/local/bin/bun",
+      argv1: "dist/index.js",
+      cwd: dir,
+      version: "1.5.0",
+    };
+    expect(executedFile(inputs)).toBe(dist);
+    expect(computeBuildIdentity(inputs).artifact).toBe(dir);
+  });
+});
+
+describe("publishBuild", () => {
+  const identity: BuildIdentity = {
+    version: "1.5.0-rc.1",
+    artifact: "/opt/homebrew/Cellar/ccmux-rc/1.5.0-rc.1/bin/ccmux",
+    stamp: "7:1700000000000",
+  };
+
+  it("publishes the identity while the executed file is there", () => {
+    const bin = file(join(dir, "ccmux"), "binary!", 1);
+    expect(publishBuild(identity, bin)).toEqual({ build: identity });
+  });
+
+  it("publishes no build once the executed file is gone, and keeps it aside", () => {
+    expect(publishBuild(identity, join(dir, "uninstalled"))).toEqual({
+      build: null,
+      orphanedBuild: identity,
+    });
+  });
+
+  it("an orphaned newer daemon reads as outdated to an older CLI", () => {
+    // The downgrade: `brew uninstall ccmux-rc` leaves the 1.5 daemon running.
+    // With its identity published, a 1.4.8 CLI keeps it as foreign (newer);
+    // with none, every shipped CLI replaces it.
+    const older: BuildIdentity = {
+      version: "1.4.8",
+      artifact: "/opt/homebrew/Cellar/ccmux/1.4.8/bin/ccmux",
+      stamp: "5:1690000000000",
+    };
+    expect(classifyDaemonBuild(identity, older)).toBe("foreign");
+    const { build } = publishBuild(identity, join(dir, "uninstalled"));
+    expect(classifyDaemonBuild(build, older)).toBe("outdated");
+  });
+
+  it("publishes the identity when the executed file was never known", () => {
+    // Identity computation failed at import: nothing says the file is gone.
+    expect(publishBuild(identity, "")).toEqual({ build: identity });
+  });
+
+  it("this process publishes its own identity: its file exists", () => {
+    expect(ownPublishedBuild()).toEqual({ build: BUILD_IDENTITY });
   });
 });

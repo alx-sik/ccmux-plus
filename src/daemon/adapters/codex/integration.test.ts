@@ -18,6 +18,10 @@ import {
 import { LogWatcher } from "../../watcher";
 import { CodexLogAdapter } from "./log-adapter";
 import {
+  hasCodexViewportState,
+  rememberCodexViewportState,
+} from "./viewport-state";
+import {
   jsonl,
   codexSessionMeta,
   codexEventMsg as eventMsg,
@@ -273,6 +277,39 @@ describe("Codex LogWatcher integration", () => {
     await internals.pollOnce();
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(incrementalParses).toBe(1);
+  });
+
+  it("keeps Codex viewport activity separate from neutral log entries", async () => {
+    const manager = new SessionManager();
+    const watcher = new LogWatcher(new CodexLogAdapter(), manager);
+    const session = manager.createPaneTrackedSession({
+      agentType: "codex",
+      paneId: "%7",
+      cwd: "/Users/test/proj",
+      pid: 6161,
+    });
+    const path = rolloutPath(newTempDir());
+    writeFileSync(path, jsonl(sessionMeta()));
+    manager.setNativeSessionId(session.id, NATIVE_ID);
+    manager.setLogPath(session.id, path);
+    await watcher.processPath(path);
+    manager.updateSession(session.id, {
+      status: "working",
+      lastActivityAt: session.lastActivityAt ?? undefined,
+    });
+    rememberCodexViewportState(session);
+
+    const processFile = (watcher as unknown as WatcherInternals).processFile.bind(watcher);
+    appendFileSync(path, jsonl(eventMsg("2026-04-17T12:00:01Z", { type: "token_count" })));
+    await processFile(path, session.id);
+    expect(session.status).toBe("working");
+    expect(session.lastActivityAt).toBe("2026-04-17T12:00:01Z");
+    expect(hasCodexViewportState(session)).toBe(true);
+
+    appendFileSync(path, jsonl(eventMsg("2026-04-17T12:00:02Z", { type: "task_started" })));
+    await processFile(path, session.id);
+    expect(session.status).toBe("working");
+    expect(hasCodexViewportState(session)).toBe(false);
   });
 
   it("arms one poll timer no matter how often polling is started, and clears it on stop", async () => {

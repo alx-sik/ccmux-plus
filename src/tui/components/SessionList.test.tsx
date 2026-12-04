@@ -1,7 +1,9 @@
 import { describe, it, expect, afterEach, spyOn } from "bun:test";
 import { testRender } from "@opentui/solid";
 import { createMockMouse, MouseButtons } from "@opentui/core/testing";
-import { createSignal } from "solid-js";
+import { batch, createSignal } from "solid-js";
+import { RGBA } from "@opentui/core";
+import { theme } from "../theme";
 import { SessionList, isActivePaneRow } from "./SessionList";
 import { TickContext } from "../store";
 import {
@@ -13,7 +15,8 @@ import {
   scrollbarThumb,
   wheelTraps,
 } from "./test-helpers";
-import { buildFlatItems, type FlatItem, type GroupBy } from "../utils/grouping";
+import { buildFlatItems, type FlatItem } from "../utils/grouping";
+import { getAgentShortCode } from "../../lib/agents";
 import { displayWidth } from "../utils/format";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
@@ -52,33 +55,7 @@ function makeSessionItem(
   };
 }
 
-describe("SessionList worktree counts", () => {
-  function mockCountsFetch(
-    answer: (url: URL, init?: RequestInit) => Response | Promise<Response>,
-  ): URL[] {
-    const requests: URL[] = [];
-    fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((
-      input: string | URL | Request,
-      init?: RequestInit,
-    ) => {
-      const url = new URL(
-        input instanceof Request ? input.url : input.toString(),
-      );
-      // Store tests can leave debounced sidebar-state broadcasts pending.
-      if (url.pathname !== "/worktrees/counts")
-        return Promise.resolve(Response.json({}));
-      requests.push(url);
-      return Promise.resolve(answer(url, init));
-    }) as unknown as typeof fetch);
-    return requests;
-  }
-
-  async function renderSettled() {
-    // Drain fetch/json continuations before capturing the rendered facts.
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await setup.renderOnce();
-  }
-
+describe("SessionList shared repository facts", () => {
   const rows = (roots: string[]) =>
     roots.map((root, index) => ({
       session: mockEnrichedSession({
@@ -90,386 +67,181 @@ describe("SessionList worktree counts", () => {
       }),
       highlights: null,
     }));
-
-  it("keeps counts and request scope stable as solo-project sessions enter and leave waiting", async () => {
-    const [sessions, setSessions] = createSignal(rows(["/code/a", "/code/b"]));
-    const [connection, setConnection] = createSignal("connected");
-    const requests = mockCountsFetch((url) => {
-      return Response.json({
-        repos: url.searchParams
-          .getAll("repo")
-          .map((repoRoot) => ({ repoRoot, hasMain: true, linked: 2 })),
-      });
-    });
-    setup = await testRender(
-      () => (
-        <TickContext.Provider value={{ tick: () => 0 }}>
-          <SessionList
-            items={buildFlatItems(sessions(), "project", new Set(), false)}
-            sessions={sessions()}
-            groupBy="project"
-            selectedIndex={0}
-            previewWidth={30}
-            connectionState={connection()}
-          />
-        </TickContext.Provider>
-      ),
-      { width: 120, height: 20 },
-    );
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-    expect(requests[0].pathname).toBe("/worktrees/counts");
-    expect(requests[0].searchParams.getAll("repo")).toEqual([
-      "/code/a",
-      "/code/b",
-    ]);
-    expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-
-    setSessions(rows(["/code/a", "/code/b"]));
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-    setSessions(
-      rows(["/code/a", "/code/b"]).map((row, index) => ({
-        ...row,
-        session: { ...row.session, status: index === 0 ? "waiting" : "idle" },
-      })),
-    );
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-    expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-    setSessions(
-      rows(["/code/a", "/code/b"]).map((row) => ({
-        ...row,
-        session: { ...row.session, status: "waiting" },
-      })),
-    );
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-    setSessions(rows(["/code/a", "/code/b"]));
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-    expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-    setSessions(rows(["/code/a"]));
-    await renderSettled();
-    expect(requests).toHaveLength(2);
-    expect(requests[1].searchParams.getAll("repo")).toEqual(["/code/a"]);
-    setConnection("disconnected");
-    await renderSettled();
-    expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-    setConnection("connected");
-    await renderSettled();
-    expect(requests).toHaveLength(3);
-    expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-  });
-
-  it("holds the counts scope while a search filter narrows the visible rows", async () => {
-    const all = rows(["/code/a", "/code/b"]);
-    const [visible, setVisible] = createSignal(all);
-    const requests = mockCountsFetch((url) =>
-      Response.json({
-        repos: url.searchParams
-          .getAll("repo")
-          .map((repoRoot) => ({ repoRoot, hasMain: true, linked: 2 })),
-      }),
-    );
-    setup = await testRender(
-      () => (
-        <TickContext.Provider value={{ tick: () => 0 }}>
-          <SessionList
-            items={buildFlatItems(visible(), "project", new Set(), false)}
-            // The full membership, exactly as App hands it over: a query
-            // shapes `items` and must leave the counts scope alone.
-            sessions={all}
-            groupBy="project"
-            selectedIndex={0}
-            previewWidth={30}
-            connectionState="connected"
-            searchActive={false}
-          />
-        </TickContext.Provider>
-      ),
-      { width: 120, height: 20 },
-    );
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-    expect(requests[0].searchParams.getAll("repo")).toEqual([
-      "/code/a",
-      "/code/b",
-    ]);
-
-    setVisible(all.slice(0, 1));
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-    expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-  });
-
-  it("holds the counts scope while a status filter hides rows", async () => {
-    const all = rows(["/code/a", "/code/b"]).map((row, index) => ({
-      ...row,
-      session: {
-        ...row.session,
-        status: index === 0 ? ("idle" as const) : ("waiting" as const),
-      },
-    }));
-    const [visible, setVisible] = createSignal(all);
-    const requests = mockCountsFetch((url) =>
-      Response.json({
-        repos: url.searchParams
-          .getAll("repo")
-          .map((repoRoot) => ({ repoRoot, hasMain: true, linked: 2 })),
-      }),
-    );
-    setup = await testRender(
-      () => (
-        <TickContext.Provider value={{ tick: () => 0 }}>
-          <SessionList
-            items={buildFlatItems(visible(), "project", new Set(), false)}
-            sessions={all}
-            groupBy="project"
-            selectedIndex={0}
-            previewWidth={30}
-            connectionState="connected"
-          />
-        </TickContext.Provider>
-      ),
-      { width: 120, height: 20 },
-    );
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-
-    // hide-idle drops the idle row; the repo it belongs to is still a repo
-    // this picker is showing sessions for.
-    setVisible(all.filter((row) => row.session.status !== "idle"));
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-    expect(requests[0].searchParams.getAll("repo")).toEqual([
-      "/code/a",
-      "/code/b",
-    ]);
-  });
-
-  it("refetches when a session from a new repo appears", async () => {
-    const [sessions, setSessions] = createSignal(rows(["/code/a", "/code/b"]));
-    const requests = mockCountsFetch((url) =>
-      Response.json({
-        repos: url.searchParams
-          .getAll("repo")
-          .map((repoRoot) => ({ repoRoot, hasMain: true, linked: 2 })),
-      }),
-    );
-    setup = await testRender(
-      () => (
-        <TickContext.Provider value={{ tick: () => 0 }}>
-          <SessionList
-            items={buildFlatItems(sessions(), "project", new Set(), false)}
-            sessions={sessions()}
-            groupBy="project"
-            selectedIndex={0}
-            previewWidth={30}
-            connectionState="connected"
-          />
-        </TickContext.Provider>
-      ),
-      { width: 120, height: 20 },
-    );
-    await renderSettled();
-    expect(requests).toHaveLength(1);
-
-    setSessions(rows(["/code/a", "/code/b", "/code/c"]));
-    await renderSettled();
-    expect(requests).toHaveLength(2);
-    expect(requests[1].searchParams.getAll("repo")).toEqual([
-      "/code/a",
-      "/code/b",
-      "/code/c",
-    ]);
-  });
-
-  it("does not request facts for cwd, tmux, flat, or mixed-repo groups", async () => {
-    const [sessions, setSessions] = createSignal(rows(["/code/a"]));
-    const [groupBy, setGroupBy] = createSignal<GroupBy>("none");
-    const requests = mockCountsFetch(() => Response.json({ repos: [] }));
-    setup = await testRender(
-      () => (
-        <TickContext.Provider value={{ tick: () => 0 }}>
-          <SessionList
-            items={buildFlatItems(sessions(), groupBy(), new Set(), false)}
-            sessions={sessions()}
-            groupBy={groupBy()}
-            selectedIndex={0}
-            previewWidth={30}
-            connectionState="connected"
-          />
-        </TickContext.Provider>
-      ),
-      { width: 120, height: 20 },
-    );
-    for (const mode of ["cwd", "session", "window", "none"] as const) {
-      setGroupBy(mode);
-      await renderSettled();
-    }
-    setSessions(
-      rows(["/code/a", "/code/b"]).map((row) => ({
-        ...row,
-        session: { ...row.session, project: "same-name" },
-      })),
-    );
-    setGroupBy("project");
-    await renderSettled();
-    expect(requests).toHaveLength(0);
-  });
-
-  it("drops cached facts when full project membership becomes ambiguous", async () => {
-    const [sessions, setSessions] = createSignal(rows(["/code/a"]));
-    const requests = mockCountsFetch(() =>
-      Response.json({
-        repos: [{ repoRoot: "/code/a", hasMain: true, linked: 2 }],
-      }),
-    );
-    setup = await testRender(
-      () => (
-        <TickContext.Provider value={{ tick: () => 0 }}>
-          <SessionList
-            items={buildFlatItems(sessions(), "project", new Set(), false)}
-            sessions={sessions()}
-            groupBy="project"
-            selectedIndex={0}
-            previewWidth={30}
-            connectionState="connected"
-          />
-        </TickContext.Provider>
-      ),
-      { width: 120, height: 20 },
-    );
-    await renderSettled();
-    expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-    setSessions(
-      rows(["/code/a", "/code/b"]).map((row, index) => ({
-        ...row,
-        session: {
-          ...row.session,
-          project: "project-0",
-          status: index === 0 ? "idle" : "waiting",
+  const facts: import("../../daemon/repo-facts").RepoFactsResponse = {
+    headerPR: true,
+    repos: [
+      {
+        repoRoot: "/code/a",
+        repoName: "a",
+        worktrees: {
+          updatedAt: 1,
+          stale: false,
+          value: {
+            repoRoot: "/code/a",
+            repoName: "a",
+            worktrees: [
+              { path: "/code/a", branch: "main", isMain: true },
+              { path: "/code/a-one", branch: "one", isMain: false },
+              { path: "/code/a-two", branch: "two", isMain: false },
+            ],
+          },
         },
-      })),
+      },
+    ],
+  };
+
+  it("renders updated shared counts without starting a second worktree request", async () => {
+    const [data, setData] = createSignal<typeof facts>({
+      repos: [],
+      headerPR: true,
+    });
+    fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ repos: [] }),
     );
-    await renderSettled();
-    // The remaining ordinary header still names /code/a, but the full
-    // project spans two roots and is no longer eligible for scoped facts.
-    expect(setup.captureCharFrame()).toContain("project-0");
-    expect(setup.captureCharFrame()).not.toContain("main + 2 worktrees");
-    expect(requests).toHaveLength(1);
-  });
-
-  it("refreshes unchanged scope after worktree changes without blanking the previous counts", async () => {
-    const sessions = rows(["/code/a"]);
-    const pending: Array<ReturnType<typeof Promise.withResolvers<Response>>> =
-      [];
-    mockCountsFetch(() => {
-      const response = Promise.withResolvers<Response>();
-      pending.push(response);
-      return response.promise;
-    });
-    let refresh: (() => void) | undefined;
-    let timer: ReturnType<typeof setInterval> | undefined;
-    const nativeSetInterval = globalThis.setInterval;
-    const intervalSpy = spyOn(globalThis, "setInterval").mockImplementation(((
-      ...args: Parameters<typeof setInterval>
-    ) => {
-      const handle = nativeSetInterval(...args);
-      if (args[1] === 30_000) {
-        timer = handle;
-        refresh = () => args[0](...args.slice(2));
-      }
-      return handle;
-    }) as typeof setInterval);
-    const clearSpy = spyOn(globalThis, "clearInterval");
-    const answer = (linked: number) =>
-      Response.json({
-        repos: [{ repoRoot: "/code/a", hasMain: true, linked }],
-      });
-    try {
-      setup = await testRender(
-        () => (
-          <TickContext.Provider value={{ tick: () => 0 }}>
-            <SessionList
-              items={buildFlatItems(sessions, "project", new Set(), false)}
-              sessions={sessions}
-              groupBy="project"
-              selectedIndex={0}
-              previewWidth={30}
-              connectionState="connected"
-            />
-          </TickContext.Provider>
-        ),
-        { width: 120, height: 20 },
-      );
-      pending[0].resolve(answer(2));
-      await renderSettled();
-      expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-      expect(refresh).toBeDefined();
-      refresh!();
-      await renderSettled();
-      expect(pending).toHaveLength(2);
-      expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-      pending[1].resolve(answer(1));
-      await renderSettled();
-      expect(setup.captureCharFrame()).toContain("main + 1 worktree");
-      expect(setup.captureCharFrame()).not.toContain("main + 2 worktrees");
-      setup.renderer.destroy();
-      expect(clearSpy).toHaveBeenCalledWith(timer);
-    } finally {
-      intervalSpy.mockRestore();
-      clearSpy.mockRestore();
-    }
-  });
-
-  it("aborts obsolete reads and prevents stale counts from replacing a new answer", async () => {
-    const [sessions, setSessions] = createSignal(rows(["/code/a", "/code/b"]));
-    const pending: Array<{
-      response: ReturnType<typeof Promise.withResolvers<Response>>;
-      signal?: AbortSignal | null;
-    }> = [];
-    mockCountsFetch((_url, init) => {
-      const response = Promise.withResolvers<Response>();
-      pending.push({ response, signal: init?.signal });
-      return response.promise;
-    });
     setup = await testRender(
       () => (
         <TickContext.Provider value={{ tick: () => 0 }}>
           <SessionList
-            items={buildFlatItems(sessions(), "project", new Set(), false)}
-            sessions={sessions()}
-            groupBy="project"
+            items={buildFlatItems(
+              rows(["/code/a"]),
+              "project",
+              new Set(),
+              false,
+            )}
+            repoFacts={data()}
             selectedIndex={0}
             previewWidth={30}
-            connectionState="connected"
           />
         </TickContext.Provider>
       ),
       { width: 120, height: 20 },
     );
-    await renderSettled();
-    setSessions(rows(["/code/a"]));
-    await renderSettled();
-    expect(pending).toHaveLength(2);
-    expect(pending[0].signal?.aborted).toBe(true);
-    pending[1].response.resolve(
-      Response.json({
-        repos: [{ repoRoot: "/code/a", hasMain: true, linked: 2 }],
-      }),
-    );
-    await renderSettled();
+    await setup.renderOnce();
+    expect(setup.captureCharFrame()).not.toContain("main + 2 worktrees");
+    setData(facts);
+    await setup.renderOnce();
     expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-    pending[0].response.resolve(
-      Response.json({
-        repos: [{ repoRoot: "/code/a", hasMain: true, linked: 99 }],
-      }),
+    setData({ repos: [], headerPR: true });
+    await setup.renderOnce();
+    expect(setup.captureCharFrame()).not.toContain("main + 2 worktrees");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps a row's PR badge, labeled, when branch facts found no association", async () => {
+    // A branch pushed without `-u` that then gained a local commit: the
+    // daemon's per-session lookup found PR #7 by name, while the repo-facts
+    // cache could prove nothing and stored an empty answer for the branch.
+    fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ repos: [] }),
     );
-    await renderSettled();
-    expect(setup.captureCharFrame()).toContain("main + 2 worktrees");
-    expect(setup.captureCharFrame()).not.toContain("99 worktrees");
+    const session = mockEnrichedSession({
+      id: "s1",
+      project: "a",
+      cwd: "/code/a",
+      mainRepoRoot: "/code/a",
+      gitBranch: "feature",
+      tmuxTarget: "dev:1.0",
+      branchPRs: [
+        {
+          id: "7",
+          href: "https://github.com/o/a/pull/7",
+          ciStatus: "passing",
+          reviewDecision: null,
+        },
+      ],
+    });
+    setup = await testRender(
+      () => (
+        <TickContext.Provider value={{ tick: () => 0 }}>
+          <SessionList
+            items={buildFlatItems(
+              [{ session, highlights: null }],
+              "none",
+              new Set(),
+              false,
+            )}
+            repoFacts={{
+              headerPR: true,
+              repos: [
+                {
+                  repoRoot: "/code/a",
+                  repoName: "a",
+                  branchPRs: {
+                    feature: { value: [], updatedAt: 1, stale: false },
+                  },
+                },
+              ],
+            }}
+            columnHeader
+            selectedIndex={0}
+            previewWidth={30}
+          />
+        </TickContext.Provider>
+      ),
+      { width: 120, height: 8 },
+    );
+    await setup.renderOnce();
+    await setup.renderOnce();
+    const lines = setup.captureCharFrame().split("\n");
+    const row = lines.find((l) => l.includes("dev:1.0"))!;
+    const header = lines.find((l) => l.includes("version"))!;
+    expect(row).toContain("#7");
+    // The badge is a column now: its label ends where the badge does.
+    expect(header.indexOf(" pr ") + " pr".length).toBe(
+      row.indexOf("#7") + "#7".length,
+    );
+  });
+
+  it("omits shared facts for cwd, tmux, mixed-repo, or attention-only headers", async () => {
+    const [items, setItems] = createSignal<FlatItem[]>([]);
+    fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ repos: [] }),
+    );
+    setup = await testRender(
+      () => (
+        <TickContext.Provider value={{ tick: () => 0 }}>
+          <SessionList
+            items={items()}
+            repoFacts={facts}
+            selectedIndex={0}
+            previewWidth={30}
+          />
+        </TickContext.Provider>
+      ),
+      { width: 120, height: 20 },
+    );
+    for (const groupBy of ["cwd", "session", "window", "none"] as const) {
+      setItems(buildFlatItems(rows(["/code/a"]), groupBy, new Set(), false));
+      await setup.renderOnce();
+      expect(setup.captureCharFrame()).not.toContain("main + 2 worktrees");
+    }
+    setItems(
+      buildFlatItems(
+        rows(["/code/a"]).map((row) => ({
+          ...row,
+          session: { ...row.session, status: "waiting" },
+        })),
+        "project",
+        new Set(),
+        false,
+      ),
+    );
+    await setup.renderOnce();
+    expect(setup.captureCharFrame()).not.toContain("main + 2 worktrees");
+    setItems(
+      buildFlatItems(
+        rows(["/code/a", "/code/b"]).map((row) => ({
+          ...row,
+          session: { ...row.session, project: "same-name" },
+        })),
+        "project",
+        new Set(),
+        false,
+      ),
+    );
+    await setup.renderOnce();
+    expect(setup.captureCharFrame()).not.toContain("main + 2 worktrees");
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -596,6 +368,26 @@ describe("SessionList", () => {
     expect(frame).toContain("tmux server unreachable at");
     expect(frame).toContain("/private/tmp/tmux-501/work");
     expect(frame).not.toContain("No sessions found");
+  });
+
+  it("adds the recovery command when the daemon found an orphaned server", async () => {
+    const frame = await renderEmptyWithSocketError({
+      attemptedSocket: "/private/tmp/tmux-501/default",
+      message:
+        "error connecting to /private/tmp/tmux-501/default (No such file or directory)",
+      orphanedServerPid: 19086,
+    });
+    expect(frame).toContain("tmux server unreachable at");
+    expect(frame).toContain("tmux (pid 19086) is still running");
+    expect(frame).toContain("kill -USR1 19086");
+  });
+
+  it("shows no recovery command for a plain unreachable server", async () => {
+    const frame = await renderEmptyWithSocketError({
+      attemptedSocket: "/private/tmp/tmux-501/work",
+      message: "no server running",
+    });
+    expect(frame).not.toContain("kill -USR1");
   });
 
   it("keeps the plain empty state when the server is reachable", async () => {
@@ -755,6 +547,187 @@ describe("SessionList", () => {
     expect(frame).not.toContain("filler-0");
   });
 
+  it("preserves manual wheel scroll across SSE item updates when selected session does not change", async () => {
+    const buildItems = (promptSuffix: string): FlatItem[] => [
+      makeHeader("proj", 12),
+      ...Array.from({ length: 12 }, (_, i) =>
+        makeSessionItem(`s${i}`, "proj", {
+          cwd: i === 11 ? "/code/target-end" : `/code/filler-${i}`,
+          lastPrompt: `prompt ${i} ${promptSuffix}`,
+        }),
+      ),
+    ];
+    const [items, setItems] = createSignal(buildItems("v1"));
+    const [selectedIndex, setSelectedIndex] = createSignal(12);
+    const [tick] = createSignal(0);
+    setup = await testRender(
+      () => (
+        <TickContext.Provider value={{ tick }}>
+          <SessionList
+            items={items()}
+            selectedIndex={selectedIndex()}
+            previewWidth={30}
+            promptDisplay="row2"
+          />
+        </TickContext.Provider>
+      ),
+      { width: 80, height: 12 },
+    );
+    await setup.renderOnce();
+    await setup.renderOnce();
+    const [box] = findScrollBoxes(setup.renderer);
+    expect(box!.scrollTop).toBeGreaterThan(0);
+
+    // User scrolls up to the top with mouse wheel while s11 remains selected
+    box!.scrollTo(0);
+    await setup.renderOnce();
+    expect(box!.scrollTop).toBe(0);
+    expect(setup.captureCharFrame()).toContain("filler-0");
+
+    // SSE session_updated arrives (new items array, same selected session s11)
+    setItems(buildItems("v2"));
+    await setup.renderOnce();
+    await setup.renderOnce();
+    expect(box!.scrollTop).toBe(0);
+    expect(setup.captureCharFrame()).toContain("filler-0");
+
+    // Explicit selection change to s10 DOES scroll it into view
+    setSelectedIndex(11);
+    await setup.renderOnce();
+    expect(box!.scrollTop).toBeGreaterThan(0);
+  });
+
+  it("updates index-dependent props reactively when an earlier item is inserted without recreating existing FlatItems", async () => {
+    const s1 = makeSessionItem("s1", "proj", { cwd: "/code/one" });
+    const s2 = makeSessionItem("s2", "proj", { cwd: "/code/two" });
+    const [items, setItems] = createSignal<FlatItem[]>([s1, s2]);
+    const calls: Array<{ id: string; index: number }> = [];
+    const [tick] = createSignal(0);
+    setup = await testRender(
+      () => (
+        <TickContext.Provider value={{ tick }}>
+          <SessionList
+            items={items()}
+            selectedIndex={0}
+            previewWidth={30}
+            onActivate={(item, index) => {
+              if (item.type === "session") {
+                calls.push({ id: item.filteredSession.session.id, index });
+              }
+            }}
+          />
+        </TickContext.Provider>
+      ),
+      { width: 80, height: 20 },
+    );
+    await setup.renderOnce();
+
+    // Insert s0 before s1 while keeping s1 and s2 FlatItem references intact
+    const s0 = makeSessionItem("s0", "proj", { cwd: "/code/zero" });
+    setItems([s0, s1, s2]);
+    await setup.renderOnce();
+
+    // Click s1 (now at row 1): index passed to onActivate must be 1, not stale 0
+    await setup.mockMouse.click(3, 1);
+    expect(calls).toEqual([{ id: "s1", index: 1 }]);
+  });
+
+  it("applies synced scrollTop verbatim and disables drag auto-scroll on scrollbox", async () => {
+    const items: FlatItem[] = [
+      makeHeader("proj", 20),
+      ...Array.from({ length: 20 }, (_, i) =>
+        makeSessionItem(`s${i}`, "proj", {
+          cwd: `/code/item-${i}`,
+          lastPrompt: `prompt ${i}`,
+        }),
+      ),
+    ];
+    const [scrollSync, setScrollSync] = createSignal<{
+      top: number;
+      generation: number;
+    } | null>({ top: 7, generation: 1 });
+    const userScrolls: number[] = [];
+    const [tick] = createSignal(0);
+    setup = await testRender(
+      () => (
+        <TickContext.Provider value={{ tick }}>
+          <SessionList
+            items={items}
+            selectedIndex={5}
+            previewWidth={30}
+            promptDisplay="row2"
+            scrollSync={scrollSync()}
+            onUserScroll={(top) => userScrolls.push(top)}
+          />
+        </TickContext.Provider>
+      ),
+      { width: 80, height: 12 },
+    );
+    await setup.renderOnce();
+    await setup.renderOnce();
+    const [box] = findScrollBoxes(setup.renderer);
+    // Exact scrollTop=7 applied instead of scrollTarget's minimum scroll
+    expect(box!.scrollTop).toBe(7);
+    // Drag auto-scroll disabled so mid-click window switches cannot runaway scroll
+    expect(
+      (box as unknown as { autoScrollThresholdVertical: number })
+        .autoScrollThresholdVertical,
+    ).toBe(-1);
+    // Programmatic sync must not echo back through onUserScroll
+    expect(userScrolls).toEqual([]);
+
+    // Updating scrollSync generation moves scrollTop verbatim again
+    setScrollSync({ top: 3, generation: 2 });
+    await setup.renderOnce();
+    expect(box!.scrollTop).toBe(3);
+    expect(userScrolls).toEqual([]);
+  });
+
+  it("clears suppressSelectionScroll after clicking an already-selected row so subsequent keyboard navigation scrolls", async () => {
+    const items: FlatItem[] = [
+      makeHeader("proj", 14),
+      ...Array.from({ length: 14 }, (_, i) =>
+        makeSessionItem(`s${i}`, "proj", {
+          cwd: `/code/item-${i}`,
+          lastPrompt: `prompt ${i}`,
+        }),
+      ),
+    ];
+    const [selectedIndex, setSelectedIndex] = createSignal(1);
+    const [tick] = createSignal(0);
+    setup = await testRender(
+      () => (
+        <TickContext.Provider value={{ tick }}>
+          <SessionList
+            items={items}
+            selectedIndex={selectedIndex()}
+            previewWidth={30}
+            promptDisplay="row2"
+            onActivate={(_item, idx) => {
+              // Clicking row 1 when selectedIndex is already 1 is a reactive no-op
+              setSelectedIndex(idx);
+            }}
+          />
+        </TickContext.Provider>
+      ),
+      { width: 80, height: 10 },
+    );
+    await setup.renderOnce();
+    await setup.renderOnce();
+    const [box] = findScrollBoxes(setup.renderer);
+    expect(box!.scrollTop).toBe(0);
+
+    // Click already-selected row 1 (y=1 right below header)
+    await setup.mockMouse.click(3, 1);
+    await setup.renderOnce();
+    expect(box!.scrollTop).toBe(0);
+
+    // Next programmatic/keyboard jump to off-screen row 13 MUST scroll into view
+    setSelectedIndex(13);
+    await setup.renderOnce();
+    expect(box!.scrollTop).toBeGreaterThan(0);
+  });
+
   it("routes clicks to onActivate with the right item and index", async () => {
     const items: FlatItem[] = [
       makeHeader("proj", 2),
@@ -829,7 +802,7 @@ describe("SessionList", () => {
     ]);
   });
 
-  it("renders separator between groups but not before first", async () => {
+  it("draws every group header as a one-line rule, with no divider row", async () => {
     const items: FlatItem[] = [
       makeHeader("group1", 1),
       makeSessionItem("s1", "group1"),
@@ -837,21 +810,331 @@ describe("SessionList", () => {
       makeSessionItem("s2", "group2"),
     ];
     const frame = await renderList(items);
-    // Both groups render
-    expect(frame).toContain("group1");
-    expect(frame).toContain("group2");
-    // Separator exists between groups (the ─ character)
-    expect(frame).toContain("─");
-    // Verify separator is between groups by checking line order
     const lines = frame.split("\n");
     const group1Line = lines.findIndex((l) => l.includes("group1"));
-    const separatorLine = lines.findIndex(
-      (l, i) => i > group1Line && l.includes("─"),
-    );
     const group2Line = lines.findIndex((l) => l.includes("group2"));
     expect(group1Line).toBeGreaterThanOrEqual(0);
-    expect(separatorLine).toBeGreaterThan(group1Line);
-    expect(group2Line).toBeGreaterThan(separatorLine);
+    expect(group2Line).toBeGreaterThan(group1Line);
+    // The header line carries the rule itself...
+    expect(lines[group1Line]).toMatch(/group1 \(1\) ─+/);
+    expect(lines[group2Line]).toMatch(/group2 \(1\) ─+/);
+    // ...so no line between the groups is a bare rule.
+    for (let i = group1Line + 1; i < group2Line; i++) {
+      expect(lines[i].trim()).not.toMatch(/^─+$/);
+    }
+    // The rule ends on the column the rows' last cell does: the header is
+    // sized from the scrollbox viewport, not a guess at the scrollbar. The
+    // viewport inset lands the frame after the first layout, as in the app.
+    await setup.renderOnce();
+    const settled = setup.captureCharFrame().split("\n");
+    const header = settled[group1Line].replace(/█\s*$/, "").trimEnd();
+    const row = settled[group1Line + 1].replace(/█\s*$/, "").trimEnd();
+    expect(header).toMatch(/─$/);
+    expect(header.length).toBe(row.length);
+  });
+
+  it("recalculates scroll target when row layout grows so selected row stays in view", async () => {
+    const items: FlatItem[] = Array.from({ length: 10 }, (_, i) =>
+      makeSessionItem(`s${i}`, "g", {
+        cwd: `/Users/test/Code/proj-${i}`,
+        lastPrompt: `prompt-${i}`,
+      }),
+    );
+    const [promptDisplay, setPromptDisplay] = createSignal<"off" | "row2">(
+      "off",
+    );
+    setup = await testRender(
+      () => (
+        <TickContext.Provider value={{ tick: () => 0 }}>
+          <SessionList
+            items={items}
+            selectedIndex={9}
+            previewWidth={0}
+            promptDisplay={promptDisplay()}
+          />
+        </TickContext.Provider>
+      ),
+      { width: 80, height: 12 },
+    );
+    await setup.renderOnce();
+    await setup.renderOnce();
+
+    const [box] = findScrollBoxes(setup.renderer);
+    expect(box!.scrollTop).toBe(0);
+    expect(setup.captureCharFrame()).toContain("proj-9");
+
+    // Enabling row2 doubles each session row height (10 -> 20 lines in a 12-line
+    // viewport), pushing selected row 9 below the fold unless scroll recalculates.
+    setPromptDisplay("row2");
+    await setup.renderOnce();
+    await setup.renderOnce();
+
+    expect(box!.scrollTop).toBe(8);
+    expect(setup.captureCharFrame()).toContain("proj-9");
+    expect(setup.captureCharFrame()).toContain("prompt-9");
+  });
+});
+
+describe("SessionList user scroll", () => {
+  const rows = (n: number): FlatItem[] =>
+    Array.from({ length: n }, (_, i) =>
+      makeSessionItem(`s${i}`, "g", {
+        project: `row-${i}`,
+        cwd: `/code/row-${i}`,
+      }),
+    );
+
+  async function mount(count: number, selected = 0) {
+    const [items, setItems] = createSignal(rows(count));
+    const [index, setIndex] = createSignal(selected);
+    const [scrollSync, setScrollSync] = createSignal<{
+      top: number;
+      generation: number;
+    } | null>(null);
+    const userScrolls: number[] = [];
+    const moves: number[] = [];
+    let wheels = 0;
+    setup = await testRender(
+      () => (
+        <TickContext.Provider value={{ tick: () => 0 }}>
+          <SessionList
+            items={items()}
+            selectedIndex={index()}
+            previewWidth={0}
+            promptLines={3}
+            scrollSync={scrollSync()}
+            onWheel={() => wheels++}
+            onUserScroll={(top) => userScrolls.push(top)}
+            onScrollMoved={(top) => moves.push(top)}
+          />
+        </TickContext.Provider>
+      ),
+      { width: 60, height: 12 },
+    );
+    await frames();
+    const [box] = findScrollBoxes(setup.renderer);
+    return {
+      box: box!,
+      items,
+      setItems,
+      setIndex,
+      setScrollSync,
+      /** Resort the list so the row at `from` lands at `to`, still selected. */
+      async moveSelected(from: number, to: number) {
+        const next = [...items()];
+        next.splice(to, 0, ...next.splice(from, 1));
+        batch(() => {
+          setItems(next);
+          setIndex(to);
+        });
+        await frames();
+      },
+      /** Give the rows in [from, to) a prompt, and so a wrapped block. */
+      async growRows(from: number, to: number) {
+        setItems(
+          items().map((item, i) =>
+            i >= from && i < to
+              ? makeSessionItem(`s${i}`, "g", {
+                  project: `row-${i}`,
+                  cwd: `/code/row-${i}`,
+                  lastPrompt: "wrapped prompt text ".repeat(12),
+                })
+              : item,
+          ),
+        );
+        await frames();
+      },
+      userScrolls,
+      moves,
+      wheels: () => wheels,
+      mouse: createMockMouse(setup.renderer),
+    };
+  }
+
+  async function frames() {
+    for (let i = 0; i < 3; i++) await setup.renderOnce();
+  }
+
+  it("reports a wheel notch", async () => {
+    const { mouse, userScrolls, wheels } = await mount(50);
+    await mouse.scroll(5, 5, "down");
+    await frames();
+    expect(userScrolls).toEqual([1]);
+    expect(wheels()).toBe(1);
+  });
+
+  it.each([
+    { end: "top", direction: "up" },
+    { end: "bottom", direction: "down" },
+  ] as const)(
+    "reports a wheel clamped at the $end without reporting a scroll",
+    async ({ end, direction }) => {
+      const { mouse, box, setScrollSync, userScrolls, moves, wheels } =
+        await mount(50);
+      const max = box.scrollHeight - box.viewport.height;
+      expect(max).toBeGreaterThan(0);
+      const top = end === "top" ? 0 : max;
+      setScrollSync({ top, generation: 1 });
+      await frames();
+      expect(box.scrollTop).toBe(top);
+      // A peer's sync is not a wheel.
+      expect(wheels()).toBe(0);
+      moves.length = 0;
+
+      await mouse.scroll(5, 5, direction);
+      await frames();
+
+      expect(box.scrollTop).toBe(top);
+      expect(wheels()).toBe(1);
+      expect(userScrolls).toEqual([]);
+      expect(moves).toEqual([]);
+    },
+  );
+
+  it("reports a scrollbar press", async () => {
+    const { mouse, box, userScrolls } = await mount(50);
+    await mouse.click(box.x + box.width - 1, box.y + box.height - 1);
+    await frames();
+    expect(box.scrollTop).toBeGreaterThan(0);
+    expect(userScrolls).toContain(box.scrollTop);
+  });
+
+  it("records a layout clamp without reporting it as user scroll", async () => {
+    const { box, items, setItems, userScrolls, moves, wheels, mouse } =
+      await mount(50);
+    await mouse.scroll(5, 5, "down");
+    await frames();
+    expect(box.scrollTop).toBe(1);
+    expect(wheels()).toBe(1);
+    userScrolls.length = 0;
+    moves.length = 0;
+
+    setItems(items().slice(0, 10));
+    await frames();
+
+    expect(box.scrollTop).toBe(0);
+    expect(moves).toEqual([0]);
+    expect(userScrolls).toEqual([]);
+    expect(wheels()).toBe(1);
+  });
+
+  describe("when rows change height under an unchanged selection", () => {
+    const rowIsVisible = (n: number) =>
+      new RegExp(`row-${n}\\b`).test(setup.captureCharFrame());
+
+    it("keeps the selected row in view as rows above it grow", async () => {
+      const { growRows, box, userScrolls } = await mount(30, 8);
+      expect(rowIsVisible(8)).toBe(true);
+      const before = box.scrollTop;
+      await growRows(0, 8);
+      expect(box.scrollTop).toBeGreaterThan(before);
+      expect(rowIsVisible(8)).toBe(true);
+      expect(userScrolls).toEqual([]);
+    });
+
+    it("keeps the selected row whole as it grows itself", async () => {
+      const { growRows, box } = await mount(30, 11);
+      const before = box.scrollTop;
+      await growRows(11, 12);
+      expect(box.scrollTop).toBe(before + 3);
+      expect(rowIsVisible(11)).toBe(true);
+    });
+
+    it("leaves the offset alone when only rows below it grow", async () => {
+      const { growRows, box } = await mount(30, 8);
+      const before = box.scrollTop;
+      await growRows(9, 30);
+      expect(box.scrollTop).toBe(before);
+    });
+
+    it("leaves the offset alone after a user scroll", async () => {
+      const { growRows, box, mouse } = await mount(30, 8);
+      await mouse.scroll(5, 5, "down");
+      await frames();
+      const before = box.scrollTop;
+      await growRows(0, 8);
+      expect(box.scrollTop).toBe(before);
+    });
+
+    it("leaves the offset alone after a peer sidebar's scroll", async () => {
+      const { growRows, box, setScrollSync } = await mount(30, 8);
+      setScrollSync({ top: 15, generation: 1 });
+      await frames();
+      await growRows(0, 8);
+      expect(box.scrollTop).toBe(15);
+    });
+  });
+
+  describe("when a resort moves the selected row", () => {
+    const rowIsVisible = () => /row-0\b/.test(setup.captureCharFrame());
+
+    it("keeps it in view", async () => {
+      const { moveSelected, userScrolls } = await mount(30);
+      expect(rowIsVisible()).toBe(true);
+      await moveSelected(0, 29);
+      expect(rowIsVisible()).toBe(true);
+      await moveSelected(29, 0);
+      expect(rowIsVisible()).toBe(true);
+      expect(userScrolls).toEqual([]);
+    });
+
+    it("keeps it in view when new rows push it past the old content", async () => {
+      const { setItems, items, setIndex } = await mount(15);
+      batch(() => {
+        const [selected, ...rest] = items();
+        setItems([...rest, ...rows(30).slice(15), selected!]);
+        setIndex(29);
+      });
+      await frames();
+      expect(rowIsVisible()).toBe(true);
+    });
+
+    it("leaves the offset alone after a user scroll, until the selection changes", async () => {
+      const { moveSelected, mouse, box, setIndex } = await mount(30);
+      await mouse.scroll(5, 5, "down");
+      await frames();
+      await moveSelected(0, 29);
+      expect(box.scrollTop).toBe(1);
+
+      setIndex(2);
+      await frames();
+      setIndex(29);
+      await frames();
+      expect(rowIsVisible()).toBe(true);
+      await moveSelected(29, 0);
+      expect(rowIsVisible()).toBe(true);
+    });
+
+    it("leaves the offset alone after a peer sidebar's scroll", async () => {
+      const { moveSelected, box, setScrollSync } = await mount(30);
+      setScrollSync({ top: 9, generation: 1 });
+      await frames();
+      expect(rowIsVisible()).toBe(false);
+      await moveSelected(0, 29);
+      expect(box.scrollTop).toBe(9);
+    });
+
+    it("leaves the offset alone after a peer scroll that kept it in view", async () => {
+      const { moveSelected, box, setIndex, setScrollSync } = await mount(30);
+      setIndex(5);
+      await frames();
+      setScrollSync({ top: 2, generation: 1 });
+      await frames();
+      expect(setup.captureCharFrame()).toMatch(/row-5\b/);
+      await moveSelected(5, 29);
+      expect(box.scrollTop).toBe(2);
+    });
+
+    it("follows again once a resize has overridden the user's scroll", async () => {
+      const { moveSelected, mouse } = await mount(30);
+      await mouse.scroll(5, 5, "down");
+      await frames();
+      setup.resize(60, 14);
+      await frames();
+      expect(rowIsVisible()).toBe(true);
+      await moveSelected(0, 29);
+      expect(rowIsVisible()).toBe(true);
+    });
   });
 });
 
@@ -868,6 +1151,129 @@ describe("isActivePaneRow", () => {
     expect(isActivePaneRow({ tmuxPane: "%1" }, "%1")).toBe(true);
     expect(isActivePaneRow({ tmuxPane: "%1" }, "%2")).toBe(false);
     expect(isActivePaneRow({ tmuxPane: "%1" }, null)).toBe(false);
+  });
+});
+
+describe("SessionList column header", () => {
+  async function renderHeaderCase(opts: {
+    columnHeader: boolean;
+    width?: number;
+    sidebar?: boolean;
+    promptLines?: number;
+    summary?: string | null;
+    showPreview?: boolean;
+  }) {
+    const [tick] = createSignal(0);
+    const items = [
+      makeSessionItem("s1", "g", {
+        tmuxTarget: "main:1.1",
+        tmuxPane: "%1",
+        agentType: "claude",
+        summary: opts.summary,
+        lastPrompt: "wrap this prompt under the row",
+      }),
+    ];
+    setup = await testRender(
+      () => (
+        <TickContext.Provider value={{ tick }}>
+          <SessionList
+            items={items}
+            selectedIndex={0}
+            previewWidth={30}
+            columnHeader={opts.columnHeader}
+            sidebar={opts.sidebar}
+            promptLines={opts.promptLines}
+            showPreview={opts.showPreview}
+          />
+        </TickContext.Provider>
+      ),
+      { width: opts.width ?? 100, height: 8 },
+    );
+    await setup.renderOnce();
+    // The header pads its right edge by the scrollbox's measured inset, which
+    // the scrollbox reports from its first layout; the frame that reads it
+    // is the next one, exactly as in the live picker.
+    await setup.renderOnce();
+    return setup.captureCharFrame().split("\n");
+  }
+
+  it("draws the labels above the rows when asked, at md and up", async () => {
+    const lines = await renderHeaderCase({ columnHeader: true });
+    const header = lines.find((l) => l.includes("pane") && l.includes("age"));
+    expect(header).toBeDefined();
+    expect(header).toContain("status");
+    expect(header).toContain("project");
+    expect(header).toContain("agent");
+    expect(header).toContain("version");
+  });
+
+  it("ends each right-side label on the column its cell ends on", async () => {
+    const lines = await renderHeaderCase({ columnHeader: true });
+    const header = lines.find((l) => l.includes("pane") && l.includes("age"))!;
+    const row = lines.find((l) => l.includes("main:1.1"))!;
+    // `age` is the last cell on both lines, right-aligned to the same edge.
+    expect(header.trimEnd().length).toBe(row.trimEnd().length);
+    // The pane target is right-aligned in its 12-column cell, so its last
+    // character sits under the last character of `pane`.
+    const paneEnd = header.indexOf("pane") + "pane".length;
+    const targetEnd = row.indexOf("main:1.1") + "main:1.1".length;
+    expect(paneEnd).toBe(targetEnd);
+    // The status glyph and the label share a start column.
+    expect(header.indexOf("status")).toBe(row.search(/[●○◐◯◌]/));
+  });
+
+  it("follows the block layout, which drops the prompt cell", async () => {
+    const lines = await renderHeaderCase({
+      columnHeader: true,
+      promptLines: 2,
+      summary: "wrote a summary",
+    });
+    const header = lines.find((l) => l.includes("pane") && l.includes("age"))!;
+    const row = lines.find((l) => l.includes("main:1.1"))!;
+    expect(header).not.toContain("prompt");
+    const paneEnd = header.indexOf("pane") + "pane".length;
+    const targetEnd = row.indexOf("main:1.1") + "main:1.1".length;
+    expect(paneEnd).toBe(targetEnd);
+  });
+
+  it("draws the labels in subtext", async () => {
+    await renderHeaderCase({ columnHeader: true });
+    const label = setup
+      .captureSpans()
+      .lines.flatMap((l) => l.spans)
+      .find((span) => span.text.includes("version"));
+    expect(label?.fg.toInts()).toEqual(RGBA.fromHex(theme.subtext).toInts());
+  });
+
+  it("keeps the labels that fit when the preview narrows the list", async () => {
+    // 100 columns with a 30% preview: the list lays out at 70, below `md`,
+    // but the terminal is not, so the smaller layout's labels still draw.
+    const lines = await renderHeaderCase({
+      columnHeader: true,
+      width: 100,
+      showPreview: true,
+    });
+    const header = lines.find((l) => l.includes("pane") && l.includes("age"))!;
+    expect(header).toBeDefined();
+    expect(header).toContain("status");
+    // The two-column short agent code keeps its label: `agent` starts on
+    // the column the code does, borrowing the pane cell's unused width.
+    const row = lines.find((l) => l.includes("main:1.1"))!;
+    const code = getAgentShortCode("claude");
+    expect(header.indexOf("agent")).toBe(row.indexOf(` ${code} `) + 1);
+    // `pane` still ends where its column does.
+    expect(header.indexOf("pane") + "pane".length).toBe(
+      row.indexOf("main:1.1") + "main:1.1".length,
+    );
+  });
+
+  it("stays off when not asked, in the sidebar, and below md", async () => {
+    const off = await renderHeaderCase({ columnHeader: false });
+    expect(off.some((l) => l.includes("version"))).toBe(false);
+    const sidebar = await renderHeaderCase({ columnHeader: true, sidebar: true });
+    expect(sidebar.some((l) => l.includes("version"))).toBe(false);
+    const narrow = await renderHeaderCase({ columnHeader: true, width: 79 });
+    expect(narrow.some((l) => l.includes("version"))).toBe(false);
   });
 });
 

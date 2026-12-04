@@ -37,6 +37,13 @@ export type DaemonHealth =
 export interface TmuxSocketError {
   attemptedSocket: string | null;
   message: string;
+  /**
+   * Set when the socket FILE is gone but a tmux server still holds it open
+   * (`orphaned-tmux-server.ts`): the server is alive and recoverable with
+   * SIGUSR1, which is what this pid is for. Additive: absent means unknown,
+   * which reads the same as "no orphaned server".
+   */
+  orphanedServerPid?: number | null;
 }
 
 /**
@@ -118,8 +125,12 @@ export interface SidebarStateEvent extends BaseSSEEvent {
   selectedSessionId: string | null;
   /** Group header key when a header row is selected */
   selectedHeaderKey?: string | null;
+  /** Vertical scroll offset of the originating sidebar so peers stay aligned */
+  scrollTop?: number;
   /** Monotonic version counter for stale echo detection */
   version?: number;
+  /** Originating sidebar instance UUID so peer sidebars never drop lower local counters */
+  senderId?: string;
 }
 
 /**

@@ -55,6 +55,7 @@ import {
   truncateHighlighted,
 } from "../utils/format";
 import { Text } from "./Text";
+import { sidebarWindowLocation } from "../utils/grouping";
 
 export interface SessionItemHighlights {
   project?: string | null;
@@ -69,6 +70,7 @@ interface SessionItemProps {
   session: EnrichedSession;
   selected: boolean;
   index: number;
+  marked?: boolean;
   highlights?: SessionItemHighlights | null;
   /** Live transcript-search snippet, shown dim in the prompt cell to explain
    * why the row matched when no prompt highlight applies. */
@@ -95,6 +97,7 @@ interface SessionItemProps {
   breakpoints?: BreakpointConfig;
   dimmed?: boolean;
   sidebar?: boolean;
+  sidebarTmuxSession?: string | null;
   ageFadeAfter?: number;
   needsYou?: boolean;
   sharedTmuxSession?: string;
@@ -315,6 +318,7 @@ export function prStateColor(
 interface FieldRenderContext {
   session: EnrichedSession;
   index: number;
+  marked?: boolean;
   iconStyle?: IconStyle;
   highlights?: SessionItemProps["highlights"];
   isActivePane?: boolean;
@@ -323,6 +327,7 @@ interface FieldRenderContext {
   dimmed?: boolean;
   ageFaded?: boolean;
   sidebar?: boolean;
+  windowLabel: string;
   transcriptSnippet?: string;
   matchSource?: MatchSource;
   agentColor: string;
@@ -544,8 +549,10 @@ const FieldCell: Component<{
     case "index":
       return (
         <box width={width}>
-          <Text fg={dimColor(ctx, theme.overlay)}>
-            {ctx.index < 9 ? `${ctx.index + 1}` : " "}
+          <Text fg={dimColor(ctx, theme.overlay)} wrapMode="none">
+            {ctx.marked
+              ? "✓"
+              : ctx.windowLabel || (ctx.index < 9 ? `${ctx.index + 1}` : " ")}
           </Text>
         </box>
       );
@@ -805,10 +812,20 @@ const FieldCell: Component<{
       // a state-less PR (background-agent PRs) keeps the neutral mauve.
       const color = () => prStateColor(prColorState(ctx.session) ?? "none");
       // Fixed-width cell so a flexible left side (the prompt) can never
-      // crush it out of the row.
+      // crush it out of the row. A list-sized column (`sizePrColumn`) keeps
+      // its width on every row, badge or not, and aligns like its neighbours.
+      const cellWidth = () => entry.width ?? label().length;
       return (
-        <box width={label().length} flexShrink={0}>
-          <Text fg={dimColor(ctx, color())}>{label()}</Text>
+        <box width={cellWidth()} flexShrink={0}>
+          <Text fg={dimColor(ctx, color())}>
+            {entry.width === undefined
+              ? label()
+              : alignText(
+                  truncateText(label(), entry.width),
+                  entry.width,
+                  side,
+                )}
+          </Text>
         </box>
       );
     }
@@ -944,6 +961,16 @@ const RowRender: Component<{
 export const SessionItem: Component<SessionItemProps> = (props) => {
   const { tick } = useTick();
   const dims = useSharedTerminalDimensions();
+  const sidebarLocation = () =>
+    props.sidebar
+      ? sidebarWindowLocation(props.session, props.sidebarTmuxSession)
+      : null;
+  const paneTarget = () => sidebarLocation()?.target ?? props.session.tmuxTarget;
+  const windowLabel = () => {
+    if (!props.sidebar) return "";
+    const index = sidebarLocation()?.windowIndex ?? props.session.tmuxWindowIndex;
+    return index === null || index === undefined ? "" : `${index}.`;
+  };
   const effectiveWidth = () =>
     props.showPreview
       ? Math.floor((dims().width * (100 - props.previewWidth)) / 100)
@@ -953,18 +980,28 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
   // fallback covers direct mounts (tests) and matches what SessionList
   // would have computed.
   const columns = createMemo(() => {
-    if (props.layout) return props.layout;
-    const resolved = resolveLayout(
-      !!props.sidebar,
-      effectiveWidth(),
-      props.columns,
-      props.breakpoints,
-    );
-    return applyPromptDisplay(
-      resolved,
-      props.promptDisplay ?? DEFAULT_PROMPT_DISPLAY,
-      !!props.sidebar,
-    );
+    const layout =
+      props.layout ??
+      applyPromptDisplay(
+        resolveLayout(!!props.sidebar, effectiveWidth(), props.columns, props.breakpoints),
+        props.promptDisplay ?? DEFAULT_PROMPT_DISPLAY,
+        !!props.sidebar,
+      );
+    const labelWidth = displayWidth(windowLabel());
+    if (!labelWidth) return layout;
+    const resizeIndex = (entry: ResolvedEntry): ResolvedEntry =>
+      entry.field === "index" && labelWidth > entryRightWidth(entry)
+        ? { ...entry, width: labelWidth }
+        : entry;
+    const resizeIndexes = (row: ResolvedRow): ResolvedRow => ({
+      left: row.left.map(resizeIndex),
+      right: row.right.map(resizeIndex),
+    });
+    return {
+      ...layout,
+      row1: resizeIndexes(layout.row1),
+      row2: resizeIndexes(layout.row2),
+    };
   });
 
   const maxBranchLen = () => {
@@ -1031,7 +1068,7 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
     );
     const cells = siblings.reduce((acc, e) => {
       const w =
-        e.field === "pr"
+        e.field === "pr" && e.width === undefined
           ? prLabel(props.session, e.mode).length
           : entryRightWidth(e, props.iconStyle);
       return acc + (w > 0 ? w + 1 : 0); // +1 for the inter-cell gap
@@ -1048,7 +1085,7 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
       cells +
       (attn > 0 ? attn + 1 : 0) +
       promptFloor +
-      2 + // small margin so the truncated content sits inside its flex box
+      (props.sidebar ? 0 : 2) + // the narrow sidebar spends this margin on its index
       scrollbarReserve(); // scrollbox eats width the terminal size hides
     return Math.max(12, effectiveWidth() - reserved);
   });
@@ -1068,7 +1105,7 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
     );
     const cells = siblings.reduce((acc, e) => {
       const w =
-        e.field === "pr"
+        e.field === "pr" && e.width === undefined
           ? prLabel(props.session, e.mode).length
           : e.field === "project"
             ? projectCellWidth(
@@ -1133,6 +1170,9 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
     get session() {
       return props.session;
     },
+    get marked() {
+      return props.marked;
+    },
     get index() {
       return props.index;
     },
@@ -1164,6 +1204,9 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
     get sidebar() {
       return props.sidebar;
     },
+    get windowLabel() {
+      return windowLabel();
+    },
     get transcriptSnippet() {
       return props.transcriptSnippet;
     },
@@ -1180,13 +1223,12 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
       return getAttentionLabel(props.session);
     },
     get paneInfo() {
-      return props.session.tmuxTarget
+      const target = paneTarget();
+      return target
         ? abbreviateTarget(
             props.sharedTmuxSession
-              ? props.session.tmuxTarget.slice(
-                  props.sharedTmuxSession.length + 1,
-                )
-              : props.session.tmuxTarget,
+              ? target.slice(props.sharedTmuxSession.length + 1)
+              : target,
             12,
           )
         : "";
@@ -1264,8 +1306,12 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
         backgroundColor={bgColor()}
         onMouseDown={(event) => {
           if (event.button === MouseButton.LEFT) {
+            event.preventDefault();
+            event.stopPropagation();
             props.onActivate?.();
           } else if (event.button === MouseButton.RIGHT) {
+            event.preventDefault();
+            event.stopPropagation();
             props.onContextMenu?.(event);
           }
         }}
@@ -1296,7 +1342,7 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
           <box paddingLeft={2} height={1}>
             <Text fg={dimColor(ctx, theme.subtext)}>
               {abbreviateTarget(
-                props.session.tmuxTarget ?? "",
+                paneTarget() ?? "",
                 Math.max(1, effectiveWidth() - 7),
               )}
             </Text>

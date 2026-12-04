@@ -198,6 +198,14 @@ describe("AttentionTransitions", () => {
     expect(h.attention(id)).toBe("unread");
   });
 
+  it("leaves attention unchanged while a transient signal still says working", async () => {
+    const id = h.createSession();
+    h.sessionManager.setTransientBusySource((session) => session.id === id);
+    await h.turn(id);
+    expect(h.attention(id)).toBeNull();
+    expect(h.lookups).toBe(0);
+  });
+
   it("clears unread synchronously when a new turn starts", async () => {
     // Issue #232 case 3: no await between the status change and the clear,
     // so the status line never shows a working session carrying the last

@@ -186,7 +186,7 @@ describe("CodexHookAdapter", () => {
           SessionStart: Array<{
             matcher?: string;
             statusMessage?: string;
-            hooks: Array<{ command: string; timeoutSec: number }>;
+            hooks: Array<{ type: string; command: string; timeoutSec: number }>;
           }>;
         };
       };

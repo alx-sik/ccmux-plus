@@ -26,13 +26,18 @@ import {
 import { isPaneTrackedSession, isBackgroundSession } from "./sessions";
 import { resolveDeadProcessState } from "./status-machine";
 import { matchTerminalRule } from "./terminal-detector";
-import { capturePane } from "./pane-io";
+import { tryCapturePane } from "./pane-io";
 import { tmuxArgv } from "../lib/tmux-exec";
 import { detectPaneState, showsIdleClaudeComposer } from "./pane-classify";
 import { normalizeTty } from "./pane-discovery";
 import type { AttentionTracker } from "./attention-tracker";
 import type { LogAdapter } from "./log-adapter";
 import type { SessionPidMarker } from "./session-markers";
+import {
+  clearCodexViewportState,
+  hasCodexViewportState,
+  rememberCodexViewportState,
+} from "./adapters/codex/viewport-state";
 
 export interface ReconcilerDeps {
   sessionManager: {
@@ -205,10 +210,78 @@ async function reconcileNativeSession(
   }
 
   const marker = deps.hookManager.getMarkerForSession(session);
+  await applyMarkerCascade(deps, session, marker);
+}
+
+/**
+ * Fold a session's (marker, log) pair plus the pane evidence and write it,
+ * unless the inputs moved while the pane capture was in flight.
+ *
+ * The sources are a snapshot taken BEFORE `applyPermissionPaneEvidence`
+ * awaits tmux, and the log watcher and marker events keep writing during that
+ * await. Writing the snapshot's fold afterwards would undo whatever landed in
+ * the gap. The case that makes this a correctness rule rather than a nicety:
+ * `detectToolExecution` leaves an approved command at `working, pendingTool:
+ * "Bash"`, the turn ends mid-capture (the store goes `idle`, `pendingTool`
+ * cleared), and the snapshot writes `working + Bash` back. The log echo then
+ * repeats it every tick, and the stale-pane net cannot idle it either,
+ * because a pending tool vetoes that write. So nothing would ever end it.
+ *
+ * The check and the write share one synchronous continuation, and that is the
+ * whole guarantee. Returning the fold for the caller to write would put an
+ * `await` between them, and a watcher write queued in that microtask gap
+ * would land after the check and be overwritten by the stale fold anyway.
+ *
+ * A skipped write needs no retry: the store already holds what moved it, and
+ * the next tick (or the event that moved it) folds fresh inputs.
+ */
+async function applyMarkerCascade(
+  deps: ReconcilerDeps,
+  session: Session,
+  marker: SessionPidMarker | null,
+): Promise<void> {
+  const before = cascadeInputs(session, marker);
   const sources = collectNativeSources(session, marker);
   await applyPermissionPaneEvidence(deps, session, sources);
-  const resolved = evaluateCascade(sources);
-  deps.sessionManager.updateSession(session.id, resolved);
+  // From here to the write: no await.
+  const current = deps.sessionManager
+    .getSessions()
+    .find((s) => s.id === session.id);
+  if (!current) return;
+  const after = cascadeInputs(
+    current,
+    deps.hookManager.getMarkerForSession(current),
+  );
+  if (after !== before) return;
+  deps.sessionManager.updateSession(session.id, evaluateCascade(sources));
+}
+
+/**
+ * Everything the fold depends on, as one comparable value: what
+ * `collectNativeSources` reads, plus the binding the pane capture read through
+ * (a session rebound to another pane, or moved to another tracking arm, makes
+ * the capture evidence about the wrong pane). Primitive copies on purpose:
+ * the session object is the store's own and is mutated in place, so holding a
+ * reference across an await compares it with itself.
+ *
+ * `resolveNativeClaudeStates` uses it for the same job around its stale-pane
+ * capture: a pane verdict is written only if none of these moved meanwhile.
+ */
+function cascadeInputs(
+  session: Readonly<Session>,
+  marker: SessionPidMarker | null,
+): string {
+  return JSON.stringify([
+    session.trackingMode,
+    session.tmuxPane,
+    session.status,
+    session.attentionType,
+    session.pendingTool,
+    session.lastActivityAt,
+    marker?.state ?? null,
+    marker?.state_timestamp ?? null,
+    marker?.pending_tool ?? null,
+  ]);
 }
 
 /**
@@ -229,7 +302,7 @@ async function reconcileNativeSession(
  *    covered there either. The row then sits at `waiting` until the next
  *    real turn, refusing every handoff (issue #117).
  *
- * Both corrections mutate `sources` in place; any capture failure is a
+ * Both corrections mutate `sources` in place; a pane tmux cannot capture is a
  * fail-open no-op (the marker's `permission` stands).
  *
  * AskUserQuestion disambiguation, in full: for an agent flagged
@@ -253,7 +326,10 @@ async function applyPermissionPaneEvidence(
   deps: Pick<ReconcilerDeps, "agents" | "now">,
   session: Session,
   sources: CascadeSource[],
-  capture: (paneId: string, lines?: number) => Promise<string> = capturePane,
+  capture: (
+    paneId: string,
+    lines?: number,
+  ) => Promise<string | null> = tryCapturePane,
 ): Promise<void> {
   const agent = deps.agents.find((a) => a.name === session.agentType);
   if (!agent) return;
@@ -281,12 +357,8 @@ async function applyPermissionPaneEvidence(
     now - marker.timestamp >= STALE_PERMISSION_GRACE_MS;
   if (!disambiguates && !downgrades) return;
 
-  let content: string;
-  try {
-    content = await capture(session.tmuxPane, 50);
-  } catch {
-    return;
-  }
+  const content = await capture(session.tmuxPane, 50);
+  if (content === null) return;
 
   if (disambiguates) {
     // `matchTerminalRule` is first-match-wins over all rules, so a permission
@@ -543,6 +615,48 @@ function detectToolExecution(
  * Phase 2 (targeted): Capture pane content to distinguish plan approval vs idle.
  *   Only runs for stale "working" sessions identified in Phase 1.
  *
+ * A pending tool vetoes the `active` -> idle write and nothing else. The
+ * capture still runs, so a permission prompt, question or plan approval still
+ * upgrades the row, and a shell in the foreground (`idle`) still ends it.
+ * `active` means one capture showed no spinner line Claude-shaped enough to
+ * recognize, which a single unrecognized frame, a narrow pane that drops the
+ * duration, or a future spinner change can all produce. A log whose last word
+ * is a `tool_use` with no result says the turn is mid-tool, and the stale-pane
+ * window is exactly when that log goes quiet (a long foreground command).
+ *
+ * The veto cannot pin a row at `working`, because nothing leaves `pendingTool`
+ * set on a native `working` row once the turn is over:
+ * - Every way Claude closes a tool call writes a transcript entry that clears
+ *   it (`status-machine.ts`): the `tool_result`, the rejection result for a
+ *   denied or escaped permission prompt, the `[Request interrupted by user for
+ *   tool use]` text array an interrupt writes, and the turn enders
+ *   (`end_turn`, `turn_duration`, `stop_hook_summary`).
+ * - A marker sets it only alongside `waiting` (`nativeMarkerSource`), and this
+ *   loop reads `working` rows only. The one path that carries a marker's
+ *   value onto a `working` row is `detectToolExecution`, which promotes a
+ *   `waiting` Bash permission row while a shell child is running, keeping
+ *   `pendingTool: "Bash"`. That is an approved command mid-run, and the
+ *   command's own `tool_result` (or the interrupt entry) clears it. What
+ *   keeps that clear from being undone is `applyMarkerCascade`, which drops
+ *   a cascade fold whose inputs moved during its pane capture.
+ * - A Claude that exits takes the dead-process path above, and one with no
+ *   PID takes the mtime net, both before this check and neither gated on it.
+ *
+ * Native rows only, because every point above leans on the transcript. The
+ * pane-tracked arm reads no transcript in `claude-no-hooks` mode, so it has no
+ * such veto (see `reconcilePaneTrackedClaudeSession`).
+ *
+ * A verdict is dropped when the session moved during its capture, the same
+ * check `applyMarkerCascade` runs. The capture is a tmux round trip, and the
+ * watcher keeps parsing while it runs: a `tool_use` that lands then (the
+ * first entry after a long quiet stretch) sets `pendingTool` and a fresh
+ * `lastActivityAt`, and the capture still shows the pane from before the
+ * spinner drew. Writing its `active` verdict would idle a turn whose tool
+ * just started and fire a false Finished. The check and the writes share one
+ * synchronous continuation after `Promise.all`, so nothing can move the
+ * session between them, and a dropped verdict needs no retry: the next tick
+ * captures again against the session as it now is.
+ *
  * Dead process -> idle. No PID -> mtime safety net.
  */
 async function resolveNativeClaudeStates(
@@ -560,6 +674,8 @@ async function resolveNativeClaudeStates(
     id: string;
     paneId: string;
     wasWorking: boolean;
+    toolInFlight: boolean;
+    inputs: string;
   }> = [];
 
   for (const session of deps.sessionManager.getSessions()) {
@@ -625,6 +741,11 @@ async function resolveNativeClaudeStates(
       id: session.id,
       paneId: session.tmuxPane,
       wasWorking: session.status === "working",
+      toolInFlight: session.pendingTool !== null,
+      inputs: cascadeInputs(
+        session,
+        deps.hookManager.getMarkerForSession(session),
+      ),
     });
   }
 
@@ -633,14 +754,33 @@ async function resolveNativeClaudeStates(
   }
 
   const results = await Promise.all(
-    stalePaneSessions.map(async ({ id, paneId, wasWorking }) => ({
-      id,
-      wasWorking,
-      detection: await detectPaneState(paneId, paneById.get(paneId)),
-    })),
+    stalePaneSessions.map(
+      async ({ id, paneId, wasWorking, toolInFlight, inputs }) => ({
+        id,
+        wasWorking,
+        toolInFlight,
+        inputs,
+        detection: await detectPaneState(paneId, paneById.get(paneId)),
+      }),
+    ),
   );
 
-  for (const { id, detection, wasWorking } of results) {
+  // From here to the last write: no await.
+  for (const { id, detection, wasWorking, toolInFlight, inputs } of results) {
+    // No verdict (tmux could not capture the pane): leave the row as it is.
+    if (!detection) continue;
+    // The session moved while the pane was captured: the verdict describes
+    // the pane before that change. See the doc on this function.
+    const current = deps.sessionManager
+      .getSessions()
+      .find((s) => s.id === id);
+    if (
+      !current ||
+      cascadeInputs(current, deps.hookManager.getMarkerForSession(current)) !==
+        inputs
+    ) {
+      continue;
+    }
     const { state, attentionType, pendingTool } = detection;
     if (state === "plan_approval") {
       deps.sessionManager.updateSession(id, {
@@ -662,7 +802,11 @@ async function resolveNativeClaudeStates(
         attentionType: null,
         pendingTool: null,
       });
-    } else if (state === "active" && wasWorking) {
+    } else if (state === "active" && wasWorking && !toolInFlight) {
+      // A pending tool vetoes only this branch: `active` is "no spinner
+      // recognized in one capture", which is weak evidence next to a log that
+      // says a tool_use has no result yet. Why it cannot pin the row: the doc
+      // on this function.
       deps.sessionManager.updateSession(id, {
         status: "idle",
         attentionType: null,
@@ -745,10 +889,7 @@ async function reconcilePaneTrackedClaudeSession(
       // The marker arm does NOT clear `inPlanMode` on idle (the pane-detection
       // idle branch below does). Intentional: matches the deleted read-time
       // overlay, which only wrote `status`/`attentionType`/`pendingTool`.
-      const sources = collectNativeSources(session, marker);
-      await applyPermissionPaneEvidence(deps, session, sources);
-      const resolved = evaluateCascade(sources);
-      deps.sessionManager.updateSession(session.id, resolved);
+      await applyMarkerCascade(deps, session, marker);
       return;
     }
   }
@@ -763,6 +904,8 @@ async function reconcilePaneTrackedClaudeSession(
   const paneId = session.tmuxPane!;
   const pane = paneById.get(paneId);
   const detection = await detectPaneState(paneId, pane);
+  // No verdict (tmux could not capture the pane): leave the row as it is.
+  if (!detection) return;
   const { state, attentionType, pendingTool } = detection;
 
   if (state === "plan_approval") {
@@ -797,6 +940,14 @@ async function reconcilePaneTrackedClaudeSession(
   // `active` = the turn ended (or the permission was answered) and the pane
   // shows a live Claude with nothing in flight. Only `working`/`waiting` rows
   // are downgraded; an already-idle row gets no write at all.
+  //
+  // No pending-tool veto here, unlike the native stale-pane loop. That veto
+  // rests on the transcript clearing `pendingTool` when a tool call closes,
+  // and in `claude-no-hooks` mode no transcript is read for this row. Its
+  // `pendingTool` comes from pane rules (the tool a prompt asked about) or
+  // from `detectToolExecution` promoting an approved Bash prompt to
+  // `working`, and nothing clears either once the command finishes. Vetoing
+  // on it would keep a finished turn at `working`.
   if (
     state === "active" &&
     (session.status === "working" || session.status === "waiting")
@@ -824,8 +975,8 @@ async function reconcilePaneTrackedClaudeSession(
  * Per-session cache of the last `matchTerminalRule` result keyed by the
  * `TmuxPane.windowActivity` timestamp at which the capture ran. When tmux
  * reports the same activity timestamp on the next tick, no pane in this
- * window has produced new output, so we skip the subprocess `capturePane`
- * call and reuse the previously-derived terminal source. The cache is
+ * window has produced new output, so we skip the `tmux capture-pane`
+ * subprocess and reuse the previously-derived terminal source. The cache is
  * intentionally NOT a state cache (marker/log sources still flow through
  * the cascade every tick); only the terminal-rule contribution is
  * amortized.
@@ -857,9 +1008,16 @@ const terminalRuleCache = new Map<
   {
     windowActivity: number;
     capturedAtMs: number;
-    ruleMatch: ReturnType<typeof matchTerminalRule>;
+    visibleOnly: boolean;
+    ruleMatch: TerminalRuleRead["ruleMatch"];
+    workingFooter: boolean;
   }
 >();
+
+interface TerminalRuleRead {
+  ruleMatch: ReturnType<typeof matchTerminalRule>;
+  workingFooter: boolean;
+}
 
 /**
  * Reset the cache. Exposed for tests that want to assert per-tick capture
@@ -922,32 +1080,66 @@ async function reconcilePaneTrackedAgentSession(
   const agent = deps.agents.find((a) => a.name === session.agentType);
   if (!agent) return;
 
-  // Gate `capturePane` (and the rule match) on `TmuxPane.windowActivity`.
+  const codexLogPath =
+    session.agentType === "codex" && deps.logAdapters.has("codex")
+      ? session.logPath
+      : null;
+  const codexMarker = codexLogPath
+    ? deps.hookManager.getMarkerForSession(session)
+    : null;
+  const visibleOnly = codexLogPath !== null && codexMarker === null;
+  const before = visibleOnly ? cascadeInputs(session, null) : null;
+  const hasViewportState = codexLogPath !== null && hasCodexViewportState(session);
+
+  // Gate the pane capture (and the rule match) on `TmuxPane.windowActivity`.
   // Tmux advances this timestamp whenever any pane in the window writes
   // new output; an unchanged value means no new content can have produced
   // a different rule match, so we reuse the cached result and avoid the
   // subprocess spawn. The cascade evaluator still runs every tick to
   // react to fresh marker / log sources.
-  let ruleMatch: ReturnType<typeof matchTerminalRule>;
+  let read: TerminalRuleRead | null;
   let fromCache = false;
   const cached = terminalRuleCache.get(session.id);
   if (
+    !hasViewportState &&
     pane.windowActivity !== null &&
     cached !== undefined &&
+    cached.visibleOnly === visibleOnly &&
     cached.windowActivity === pane.windowActivity &&
     // Same-second guard (see the cache doc): only trust a capture taken in
     // a later second than the activity stamp; a same-second capture may
     // have raced output that landed after it.
     pane.windowActivity < Math.floor(cached.capturedAtMs / 1000)
   ) {
-    ruleMatch = cached.ruleMatch;
+    read = cached;
     fromCache = true;
   } else {
-    ruleMatch = await captureTerminalRule(session, agent, pane);
+    read = await captureTerminalRule(session, agent, pane, visibleOnly);
   }
 
+  if (
+    before !== null &&
+    (session.logPath !== codexLogPath ||
+      before !== cascadeInputs(session, null) ||
+      deps.hookManager.getMarkerForSession(session) !== null ||
+      !deps.sessionManager.getSessions().includes(session))
+  ) {
+    terminalRuleCache.delete(session.id);
+    return;
+  }
+
+  if (read === null && visibleOnly && hasViewportState) return;
+
+  const ruleMatch = read?.ruleMatch ?? null;
+  const captureFailed = read === null;
   const { sources, metadata, suspectPermissionUpgrade } =
-    collectPaneTrackedSources(deps, session, ruleMatch);
+    collectPaneTrackedSources(deps, session, ruleMatch, {
+      captureFailed,
+      codexViewportState: hasViewportState,
+    });
+  // A pane tmux could not capture is no evidence, and with no other source
+  // the cascade's empty default is `idle`. Leave the row as it is.
+  if (captureFailed && sources.length === 0) return;
 
   // The collector withheld a permission match its guard finds suspect. What
   // it cannot know is whether the widget is on screen RIGHT NOW — and since
@@ -955,7 +1147,7 @@ async function reconcilePaneTrackedAgentSession(
   // settles it. Confined to this branch, so routine ticks pay nothing.
   if (suspectPermissionUpgrade) {
     const live = fromCache
-      ? await captureTerminalRule(session, agent, pane)
+      ? ((await captureTerminalRule(session, agent, pane))?.ruleMatch ?? null)
       : ruleMatch;
     if (live?.status === "waiting" && live.attentionType === "permission") {
       sources.push(terminalSource(live, { upgradeOnly: sources.length > 0 }));
@@ -963,31 +1155,28 @@ async function reconcilePaneTrackedAgentSession(
   }
 
   const resolved = evaluateCascade(sources);
-  if (
-    session.agentType === "codex" &&
-    session.logPath &&
-    resolved.status === "idle" &&
-    ruleMatch?.status === "working" &&
-    !sources.some((source) => source.name === "marker")
-  ) {
-    const { lastActivityAt, status } = session;
-    const visible = await capturePane(pane.paneId, 0);
-    if (
-      session.status !== status ||
-      session.lastActivityAt !== lastActivityAt ||
-      deps.hookManager.getMarkerForSession(session)
-    ) {
-      return;
-    }
-    if (
-      showsWorkingCodexFooter(visible) &&
-      matchTerminalRule(visible, agent)?.status === "working"
-    ) {
-      resolved.status = "working";
-    }
+  const useViewportState =
+    visibleOnly &&
+    sources.some(
+      (source) => source.name === "log" && source.state.status === "idle",
+    ) &&
+    (resolved.status === "waiting" ||
+      (resolved.status === "idle" &&
+        ruleMatch?.status === "working" &&
+        read?.workingFooter));
+  if (useViewportState && resolved.status === "idle") {
+    resolved.status = "working";
   }
   const update: Partial<SessionState> = { ...metadata, ...resolved };
+  if (useViewportState || (visibleOnly && hasViewportState)) {
+    update.lastActivityAt = session.lastActivityAt ?? undefined;
+  }
   deps.sessionManager.updateSession(session.id, update);
+  if (useViewportState) {
+    rememberCodexViewportState(session);
+  } else if (codexLogPath !== null) {
+    clearCodexViewportState(session);
+  }
 }
 
 function showsWorkingCodexFooter(visible: string): boolean {
@@ -996,7 +1185,11 @@ function showsWorkingCodexFooter(visible: string): boolean {
   const end = composer === -1 ? lines.length : composer;
   const footer =
     /^\s*•\s+(?:Working|Reviewing approval request) \((?:\d+[hms]\s*)+• (?:esc|ctrl\+c) to interrupt\)(?:\s*·.*)?\s*$/i;
-  return lines.slice(Math.max(0, end - 5), end).some((line) => footer.test(line));
+  const finished = /^\s*[•─]+\s+Worked for\s+\d/i;
+  const latest = lines
+    .slice(Math.max(0, end - 5), end)
+    .findLast((line) => footer.test(line) || finished.test(line));
+  return latest !== undefined && footer.test(latest);
 }
 
 /**
@@ -1005,23 +1198,33 @@ function showsWorkingCodexFooter(visible: string): boolean {
  * decides whether a later tick may trust it). Shared by the windowActivity-
  * gated path above and the suspect-permission recapture beside it, so both
  * feed the cache identically.
+ *
+ * Null when tmux could not capture the pane, and nothing is cached then. A
+ * failed read folded to "" would match no rule, and that cached miss would be
+ * replayed for as long as a quiet pane's windowActivity stays put.
  */
 async function captureTerminalRule(
   session: Session,
   agent: AgentDef,
   pane: TmuxPane,
-): Promise<ReturnType<typeof matchTerminalRule>> {
+  visibleOnly = false,
+): Promise<TerminalRuleRead | null> {
   const capturedAtMs = Date.now();
-  const content = await capturePane(session.tmuxPane!, 50);
-  const ruleMatch = matchTerminalRule(content, agent);
+  const content = await tryCapturePane(pane.paneId, visibleOnly ? 0 : 50);
+  if (content === null) return null;
+  const read = {
+    ruleMatch: matchTerminalRule(content, agent),
+    workingFooter: visibleOnly && showsWorkingCodexFooter(content),
+  };
   if (pane.windowActivity !== null) {
     terminalRuleCache.set(session.id, {
       windowActivity: pane.windowActivity,
       capturedAtMs,
-      ruleMatch,
+      visibleOnly,
+      ...read,
     });
   }
-  return ruleMatch;
+  return read;
 }
 
 /**
@@ -1033,6 +1236,10 @@ async function captureTerminalRule(
  * WITHHELD by `dropsStalePermissionTerminalUpgrade`. Staying pure and sync is
  * the point: deciding whether that match is a live widget or a stale one needs
  * a fresh pane capture, which is the caller's job, not this function's.
+ *
+ * `captureFailed` says `ruleMatch` is null because tmux could not capture the
+ * pane, not because nothing matched. It withholds the stale-log synthetic
+ * idle, which would otherwise read the unread pane as one with no indicator.
  */
 export function collectPaneTrackedSources(
   deps: Pick<
@@ -1046,6 +1253,7 @@ export function collectPaneTrackedSources(
   >,
   session: Session,
   ruleMatch: ReturnType<typeof matchTerminalRule>,
+  options: { captureFailed?: boolean; codexViewportState?: boolean } = {},
 ): {
   sources: CascadeSource[];
   metadata: MarkerSourceMetadata;
@@ -1096,6 +1304,13 @@ export function collectPaneTrackedSources(
   let logSourceBuilt: CascadeSource | null = null;
   if (hasLinkedLog) {
     logSourceBuilt = logSource(session);
+    if (options.codexViewportState) {
+      logSourceBuilt.state = {
+        status: "idle",
+        attentionType: null,
+        pendingTool: null,
+      };
+    }
     sources.push(logSourceBuilt);
   }
 
@@ -1113,14 +1328,20 @@ export function collectPaneTrackedSources(
         terminalSource(ruleMatch, { upgradeOnly: sources.length > 0 }),
       );
     }
-  } else if (!marker && hasLinkedLog && isLinkedLogSilent(deps, session)) {
+  } else if (
+    !options.captureFailed &&
+    !marker &&
+    hasLinkedLog &&
+    isLinkedLogSilent(deps, session)
+  ) {
     // Stale-log convergence. A hookless session's log source
     // echoes its frozen `working` and the upgrade-only terminal source can
     // never downgrade it, so a log that stops appending would deadlock. With
     // no rule match (no working/waiting indicator on screen) and a silent
     // log, a fresh idle baseline safely breaks the cascade tie to idle.
     // Marker-backed sessions are excluded: hooks own their state, not this
-    // synthetic source.
+    // synthetic source. So is a failed capture: "no indicator on screen" is
+    // exactly what it cannot show.
     sources.push({
       name: "terminal",
       timestamp: deps.now(),

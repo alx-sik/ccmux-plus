@@ -35,28 +35,30 @@ function applySessionMeta(
   };
 }
 
-function applyEventMsg(
+function eventStatus(payload: CodexEventPayload): SessionState["status"] | undefined {
+  switch (payload.type) {
+    case "task_started":
+      return "working";
+    case "task_complete":
+    case "turn_aborted":
+      return "idle";
+    default:
+      return undefined;
+  }
+}
+
+function applyUserMessage(
   state: SessionState,
   payload: CodexEventPayload,
   timestamp: string,
 ): SessionState {
-  switch (payload.type) {
-    case "task_started":
-      return { ...state, status: "working" };
-    case "task_complete":
-    case "turn_aborted":
-      return { ...state, status: "idle" };
-    case "user_message": {
-      const next: SessionState = { ...state, lastUserInputAt: timestamp };
-      if ("message" in payload && typeof payload.message === "string") {
-        next.lastPrompt = payload.message;
-        next.prompts = appendPrompt(state.prompts, payload.message);
-      }
-      return next;
-    }
-    default:
-      return state;
+  if (payload.type !== "user_message") return state;
+  const next: SessionState = { ...state, lastUserInputAt: timestamp };
+  if ("message" in payload && typeof payload.message === "string") {
+    next.lastPrompt = payload.message;
+    next.prompts = appendPrompt(state.prompts, payload.message);
   }
+  return next;
 }
 
 /**
@@ -206,23 +208,35 @@ function applyResponseItem(
   };
 }
 
-function applyEntries(prev: SessionState, entries: CodexEntry[]): SessionState {
+function applyEntries(
+  prev: SessionState,
+  entries: CodexEntry[],
+): { state: SessionState; hasStatusEvidence: boolean } {
   // Captured once per batch: the wait the store fed in was established at
   // one moment, and every entry in this batch gates against that same
   // moment (and the slack its source earns).
   const anchor = waitAnchor(prev);
   let state = prev;
+  let hasStatusEvidence = false;
   for (const entry of entries) {
     state = { ...state, lastActivityAt: entry.timestamp };
     if (entry.type === "session_meta") {
       state = applySessionMeta(state, entry.payload);
     } else if (entry.type === "event_msg") {
-      state = applyEventMsg(state, entry.payload, entry.timestamp);
+      const status = eventStatus(entry.payload);
+      if (status !== undefined) {
+        state = { ...state, status };
+        hasStatusEvidence = true;
+      } else {
+        state = applyUserMessage(state, entry.payload, entry.timestamp);
+      }
     } else if (entry.type === "response_item") {
-      state = applyResponseItem(state, entry.payload, entry.timestamp, anchor);
+      const next = applyResponseItem(state, entry.payload, entry.timestamp, anchor);
+      hasStatusEvidence ||= next.status !== state.status;
+      state = next;
     }
   }
-  return state;
+  return { state, hasStatusEvidence };
 }
 
 /**
@@ -315,7 +329,7 @@ export class CodexLogAdapter implements LogAdapter {
       return { state: createInitialCodexState(), newOffset: 0, failed: true };
     }
     const entries = parseEntries(content);
-    const state = applyEntries(createInitialCodexState(), entries);
+    const { state } = applyEntries(createInitialCodexState(), entries);
     return { state, newOffset };
   }
 
@@ -343,7 +357,7 @@ export class CodexLogAdapter implements LogAdapter {
         return { state: prev, newOffset, hasNewEntries: false };
       }
       return {
-        state: applyEntries(prev, entries),
+        ...applyEntries(prev, entries),
         newOffset,
         hasNewEntries: true,
       };

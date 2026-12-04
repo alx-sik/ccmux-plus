@@ -13,7 +13,8 @@ afterEach(() => {
 async function renderHeader(props: {
   sessionCount?: number;
   totalCount?: number;
-  stoppedOnly?: boolean;
+  hideIdle?: boolean;
+  scope?: string | null;
   connectionState?: ConnectionState;
   daemonDegraded?: boolean;
   dimmed?: boolean;
@@ -25,7 +26,8 @@ async function renderHeader(props: {
       <Header
         sessionCount={props.sessionCount ?? 5}
         totalCount={props.totalCount}
-        stoppedOnly={props.stoppedOnly}
+        hideIdle={props.hideIdle}
+        scope={props.scope}
         connectionState={props.connectionState ?? "connected"}
         daemonDegraded={props.daemonDegraded}
         dimmed={props.dimmed}
@@ -56,14 +58,42 @@ describe("Header", () => {
     expect(frame).not.toContain("/");
   });
 
-  it("shows stopped indicator when stoppedOnly", async () => {
-    const frame = await renderHeader({ stoppedOnly: true });
-    expect(frame).toContain("[stopped]");
+  it("names the repo the list is narrowed to", async () => {
+    const frame = await renderHeader({
+      sessionCount: 2,
+      totalCount: 7,
+      scope: "/code/ccmux",
+    });
+    expect(frame).toContain("(2/7) ccmux");
+    expect(frame).not.toContain("/code");
+  });
+
+  it("lets a long scope give way before the degraded warning", async () => {
+    const props = {
+      sessionCount: 2,
+      totalCount: 7,
+      scope: "/code/a-repository-with-a-long-name",
+      daemonDegraded: true,
+    };
+    expect(await renderHeader({ ...props, width: 100 })).toContain(
+      "(2/7) ⚠ daemon degraded: scans failing a-repository-with-a-long-name",
+    );
+    setup.renderer.destroy();
+    const narrow = await renderHeader({ ...props, width: 60 });
+    expect(narrow).toContain(
+      "● Sessions (2/7) ⚠ daemon degraded: scans failing",
+    );
+    expect(narrow).not.toContain("a-repository-with-a-long-name");
+  });
+
+  it("shows active indicator when hideIdle", async () => {
+    const frame = await renderHeader({ hideIdle: true });
+    expect(frame).toContain("[active]");
   });
 
   it("hides active indicator by default", async () => {
-    const frame = await renderHeader({ stoppedOnly: false });
-    expect(frame).not.toContain("[stopped]");
+    const frame = await renderHeader({ hideIdle: false });
+    expect(frame).not.toContain("[active]");
   });
 
   it("shows the in-flight invoke count when nonzero", async () => {

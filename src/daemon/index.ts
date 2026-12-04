@@ -26,6 +26,7 @@ import {
   type CodexLinkCandidate,
 } from "./binder";
 import { SessionManager } from "./sessions";
+import { ClaudeNativeBusy, readClaudeNativeAgents } from "./claude-native-busy";
 import { ClaudeBackgroundSource } from "./sources/claude-background";
 import { LogWatcher } from "./watcher";
 import { ClaudeLogAdapter } from "./adapters/claude/log-adapter";
@@ -171,6 +172,7 @@ async function activateHostTerminal(): Promise<void> {
  */
 export class Daemon {
   private sessionManager: SessionManager;
+  private claudeNativeBusy = new ClaudeNativeBusy();
   private watcher: LogWatcher;
   /** Extra Claude watchers for additional config dirs
    * (`additionalClaudeConfigDirs` / `CLAUDE_CONFIG_DIR`), one per non-default
@@ -243,6 +245,9 @@ export class Daemon {
 
   constructor() {
     this.sessionManager = new SessionManager();
+    this.sessionManager.setTransientBusySource(
+      (session) => this.claudeNativeBusy.isBusy(session),
+    );
     const claudeAdapter = new ClaudeLogAdapter(this.sessionManager);
     this.logAdapters.set(claudeAdapter.agentType, claudeAdapter);
     this.watcher = new LogWatcher(claudeAdapter, this.sessionManager);
@@ -485,6 +490,7 @@ export class Daemon {
     // hydrate live via session_created/session_updated broadcasts, which
     // the constructor wires before this line.
     this.server.start();
+    this.server.startRepoFacts();
     this.attentionTransitions.start();
     this.notifier.start();
 
@@ -595,12 +601,19 @@ export class Daemon {
       // cycle) instead of reading as "every pane vanished". A genuine
       // no-server condition still yields []. Hysteresis in cleanup is the
       // backstop for anything that slips through.
-      const [processes, paneScan, processTree] = await Promise.all([
-        discoverAgentProcessesOrThrow(this.agents),
+      const processScan = discoverAgentProcessesOrThrow(this.agents);
+      const [processes, paneScan, processTree, nativeAgents] = await Promise.all([
+        processScan,
         scanTmuxPanesOrThrow(),
         ProcessTree.build(),
+        processScan.then((processes) =>
+          processes.some((process) => process.agentType === "claude")
+            ? readClaudeNativeAgents()
+            : null,
+        ),
       ]);
       const panes = paneScan.panes;
+      this.claudeNativeBusy.update(nativeAgents, processes, panes, processTree);
       this.statusBar?.updatePanes(panes, paneScan.noServer !== null);
       if (paneScan.noServer) this.recordNoTmuxServer(paneScan.noServer);
 
@@ -684,6 +697,7 @@ export class Daemon {
       this.recordScanSuccess();
     } catch (error) {
       DaemonPerf.scanEnd(scanStartNs);
+      this.server.syncPaneSummaries();
       this.recordScanFailure(error);
     }
   }

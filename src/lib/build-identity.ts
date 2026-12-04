@@ -11,7 +11,8 @@
  *
  * Three fields, compared in this order by `classifyDaemonBuild`:
  *
- * 1. `version` (package.json). A *strictly older* daemon version -> `outdated`.
+ * 1. `version` (package.json), in semver precedence, so a newer release
+ *    candidate replaces an older one and the stable replaces both. A *strictly older* daemon version -> `outdated`.
  *    Checked FIRST because a version bump is the one signal that is true
  *    across checkouts: a daemon from an older release should be replaced by
  *    any newer CLI, wherever the newer CLI lives. A *newer* daemon than this
@@ -94,26 +95,34 @@ export function computeBuildIdentity(
   inputs: BuildIdentityInputs,
 ): BuildIdentity {
   const { execPath, argv1, version } = inputs;
-  const cwd = inputs.cwd ?? process.cwd();
+  const file = executedFile(inputs);
   if (isStandaloneBinary(argv1, execPath)) {
-    const binary = realpathOr(execPath);
-    return { version, artifact: binary, stamp: stampOf(binary) };
+    return { version, artifact: file, stamp: stampOf(file) };
   }
-  const script = realpathOr(resolve(cwd, argv1 ?? ""));
-  return {
-    version,
-    artifact: dirname(dirname(script)),
-    stamp: stampOf(script),
-  };
+  return { version, artifact: dirname(dirname(file)), stamp: stampOf(file) };
 }
+
+/**
+ * The file a process actually executes, which is what its `stamp` measures:
+ * a compiled binary's realpath, or the script `bun` runs. For a binary it is
+ * also the `artifact`; for a script it is not (that is the checkout root).
+ */
+export function executedFile(inputs: BuildIdentityInputs): string {
+  if (isStandaloneBinary(inputs.argv1, inputs.execPath)) {
+    return realpathOr(inputs.execPath);
+  }
+  return realpathOr(resolve(inputs.cwd ?? process.cwd(), inputs.argv1 ?? ""));
+}
+
+const OWN_INPUTS: BuildIdentityInputs = {
+  execPath: process.execPath,
+  argv1: process.argv[1],
+  version: pkg.version,
+};
 
 function computeOwnIdentity(): BuildIdentity {
   try {
-    return computeBuildIdentity({
-      execPath: process.execPath,
-      argv1: process.argv[1],
-      version: pkg.version,
-    });
+    return computeBuildIdentity(OWN_INPUTS);
   } catch {
     return { version: pkg.version, artifact: "", stamp: "" };
   }
@@ -121,6 +130,51 @@ function computeOwnIdentity(): BuildIdentity {
 
 /** This process's identity, frozen at import (see the header). */
 export const BUILD_IDENTITY: BuildIdentity = computeOwnIdentity();
+
+/** This process's executed file, frozen at import for the same reason; "" when unknown. */
+const OWN_EXECUTED_FILE: string = (() => {
+  try {
+    return executedFile(OWN_INPUTS);
+  } catch {
+    return "";
+  }
+})();
+
+/**
+ * The `build` a daemon publishes on `/server-info`, plus the identity it
+ * stopped publishing, if any.
+ */
+export interface PublishedBuild {
+  build: BuildIdentity | null;
+  /** The identity withheld because its executed file is gone. */
+  orphanedBuild?: BuildIdentity;
+}
+
+/**
+ * `identity`, or no build at all once `file` (the daemon's own executed
+ * file) no longer exists.
+ *
+ * An uninstalled daemon can never be restarted from its own install, and the
+ * usual case is a downgrade: `brew uninstall ccmux-rc` leaves a 1.5 daemon
+ * running that a 1.4 CLI keeps as `foreign`, because it is newer. Every
+ * shipped CLI reads a missing identity as `outdated`, so publishing none
+ * lets the CLI that remains replace it (when idle, since `busy` is still
+ * published). The identity moves to `orphanedBuild` for `ccmux daemon
+ * status`, which older CLIs ignore. An unknown file ("") claims nothing.
+ */
+export function publishBuild(
+  identity: BuildIdentity,
+  file: string,
+  exists: (path: string) => boolean = existsSync,
+): PublishedBuild {
+  if (file === "" || exists(file)) return { build: identity };
+  return { build: null, orphanedBuild: identity };
+}
+
+/** `publishBuild` for this process, checked on every call. */
+export function ownPublishedBuild(): PublishedBuild {
+  return publishBuild(BUILD_IDENTITY, OWN_EXECUTED_FILE);
+}
 
 /**
  * A "transient source run": this CLI is executing a source file of a checkout
@@ -212,21 +266,52 @@ export function classifyDaemonBuild(
   return "current";
 }
 
-/** `a - b` for `major.minor.patch` (optional leading `v`). Null if either side will not parse. */
-function compareSemver(a: string, b: string): number | null {
-  const parse = (value: string): [number, number, number] | null => {
-    const match = value
-      .trim()
-      .replace(/^v/i, "")
-      .match(/^(\d+)\.(\d+)\.(\d+)/);
-    if (!match) return null;
-    return [Number(match[1]), Number(match[2]), Number(match[3])];
-  };
-  const left = parse(a);
-  const right = parse(b);
+/** The grammar from semver.org, plus an optional leading `v`. */
+const SEMVER =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-z-][0-9a-z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-z-][0-9a-z-]*))*))?(?:\+[0-9a-z-]+(?:\.[0-9a-z-]+)*)?$/i;
+
+/**
+ * `a - b` in semver precedence, prereleases included: `1.5.0-rc.9` <
+ * `1.5.0-rc.10` < `1.5.0`. Accepts an optional leading `v` and ignores build
+ * metadata. Null if either side will not parse.
+ *
+ * Also the release guard's ordering (`scripts/release-guard.ts`), so "which
+ * release is newer" and "which daemon is newer" can never disagree. `sort -V`
+ * is not a substitute: it puts `1.5.0` BEFORE `1.5.0-rc.1`.
+ */
+export function compareSemver(a: string, b: string): number | null {
+  const left = a.trim().match(SEMVER);
+  const right = b.trim().match(SEMVER);
   if (!left || !right) return null;
-  for (let i = 0; i < 3; i++) {
-    if (left[i] !== right[i]) return left[i] - right[i];
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(left[i]) - Number(right[i]);
+    if (diff !== 0) return diff;
   }
-  return 0;
+  return comparePrerelease(left[4], right[4]);
+}
+
+/** Semver rule 11: a release outranks its prereleases; identifiers compare left to right. */
+function comparePrerelease(
+  a: string | undefined,
+  b: string | undefined,
+): number {
+  if (a === undefined || b === undefined) {
+    return Number(a === undefined) - Number(b === undefined);
+  }
+  const left = a.split(".");
+  const right = b.split(".");
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    const diff = compareIdentifier(left[i], right[i]);
+    if (diff !== 0) return diff;
+  }
+  return left.length - right.length;
+}
+
+/** Numeric identifiers compare as numbers and rank below alphanumeric ones. */
+function compareIdentifier(a: string, b: string): number {
+  const aNumeric = /^\d+$/.test(a);
+  const bNumeric = /^\d+$/.test(b);
+  if (aNumeric && bNumeric) return Number(a) - Number(b);
+  if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
+  return a < b ? -1 : Number(a > b);
 }
