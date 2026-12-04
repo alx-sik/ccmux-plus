@@ -45,8 +45,8 @@ const MAX_TITLE_LENGTH = 512;
  * carries the why. A title's practical residue, once tmux's own validation
  * has had its say, is the lone ESC and C1 end of what that helper sweeps.
  */
-function normalizeTitle(text: string): string {
-  return stripTerminalNoise(text);
+export function normalizePaneTitle(text: string): string {
+  return stripTerminalNoise(text).slice(0, MAX_TITLE_LENGTH);
 }
 
 const CODEX_TITLE_METRIC = /^(?:Context \d{1,3}% left|weekly \d{1,3}% left|5h \d{1,3}% left|\d+(?:\.\d+)?[KMB]? used)$/;
@@ -95,7 +95,7 @@ export function summaryFromPaneTitle(
   // Normalize the WHOLE title, not just the capture: every rule anchors on
   // `^`, so an escape sequence ahead of the agent's own marker would defeat
   // the match itself. Idempotent, so the capture comes out clean too.
-  const title = normalizeTitle(paneTitle).slice(0, MAX_TITLE_LENGTH);
+  const title = normalizePaneTitle(paneTitle);
   if (title === "") return null;
   if (rule.empty?.some((re) => re.test(title))) return null;
 

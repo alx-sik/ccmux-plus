@@ -96,7 +96,7 @@ import {
   type PRSource,
 } from "./gh-spawn-source";
 import { getAgents, type AgentDef } from "../lib/agents";
-import { summaryFromPaneTitle } from "../lib/pane-summary";
+import { normalizePaneTitle, summaryFromPaneTitle } from "../lib/pane-summary";
 import {
   ownPublishedBuild,
   type PublishedBuild,
@@ -625,7 +625,8 @@ function paneSummaryOf(
   session: Session,
   paneInfo: TmuxPane | null | undefined,
 ): string | null {
-  if (paneInfo?.displayName) return paneInfo.displayName;
+  const manualTitle = paneInfo?.displayName && normalizePaneTitle(paneInfo.displayName);
+  if (manualTitle) return manualTitle;
   return summaryFromPaneTitle(
     session.agentType,
     paneInfo?.paneTitle ?? null,

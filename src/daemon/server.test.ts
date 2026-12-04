@@ -10409,7 +10409,7 @@ describe("syncPaneSummaries", () => {
     const pane = cache.get("%1")!;
     cache.set("%1", {
       ...pane,
-      displayName: "Fix OAuth",
+      displayName: "\x1b[31mFix OAuth\x1b[0m",
       locations: [{ target: "linked:3.0", sessionName: "linked", windowIndex: 3 }],
     });
     server.syncPaneSummaries();

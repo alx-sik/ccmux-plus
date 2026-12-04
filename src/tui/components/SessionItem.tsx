@@ -549,8 +549,10 @@ const FieldCell: Component<{
     case "index":
       return (
         <box width={width}>
-          <Text fg={dimColor(ctx, theme.overlay)}>
-            {ctx.marked ? "✓" : ctx.index < 9 ? `${ctx.index + 1}` : " "}
+          <Text fg={dimColor(ctx, theme.overlay)} wrapMode="none">
+            {ctx.marked
+              ? "✓"
+              : ctx.windowLabel || (ctx.index < 9 ? `${ctx.index + 1}` : " ")}
           </Text>
         </box>
       );
@@ -886,11 +888,6 @@ const RowRender: Component<{
       <Show when={(props.leadingIndent ?? 0) > 0}>
         <box width={props.leadingIndent} />
       </Show>
-      <Show when={props.rowIndex === 1 && props.ctx.windowLabel}>
-        <Text flexShrink={0} fg={theme.subtext}>
-          {props.ctx.windowLabel}
-        </Text>
-      </Show>
       <For each={props.row.left}>
         {(entry) => (
           <FieldCell
@@ -965,7 +962,9 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
   const { tick } = useTick();
   const dims = useSharedTerminalDimensions();
   const sidebarLocation = () =>
-    props.sidebar ? sidebarWindowLocation(props.session, props.sidebarTmuxSession) : null;
+    props.sidebar
+      ? sidebarWindowLocation(props.session, props.sidebarTmuxSession)
+      : null;
   const paneTarget = () => sidebarLocation()?.target ?? props.session.tmuxTarget;
   const windowLabel = () => {
     if (!props.sidebar) return "";
@@ -975,24 +974,34 @@ export const SessionItem: Component<SessionItemProps> = (props) => {
   const effectiveWidth = () =>
     props.showPreview
       ? Math.floor((dims().width * (100 - props.previewWidth)) / 100)
-      : dims().width - (windowLabel() ? displayWidth(windowLabel()) + 1 : 0);
+      : dims().width;
 
   // The layout normally arrives pre-resolved from SessionList; the
   // fallback covers direct mounts (tests) and matches what SessionList
   // would have computed.
   const columns = createMemo(() => {
-    if (props.layout) return props.layout;
-    const resolved = resolveLayout(
-      !!props.sidebar,
-      effectiveWidth(),
-      props.columns,
-      props.breakpoints,
-    );
-    return applyPromptDisplay(
-      resolved,
-      props.promptDisplay ?? DEFAULT_PROMPT_DISPLAY,
-      !!props.sidebar,
-    );
+    const layout =
+      props.layout ??
+      applyPromptDisplay(
+        resolveLayout(!!props.sidebar, effectiveWidth(), props.columns, props.breakpoints),
+        props.promptDisplay ?? DEFAULT_PROMPT_DISPLAY,
+        !!props.sidebar,
+      );
+    const labelWidth = displayWidth(windowLabel());
+    if (!labelWidth) return layout;
+    const resizeIndex = (entry: ResolvedEntry): ResolvedEntry =>
+      entry.field === "index" && labelWidth > entryRightWidth(entry)
+        ? { ...entry, width: labelWidth }
+        : entry;
+    const resizeIndexes = (row: ResolvedRow): ResolvedRow => ({
+      left: row.left.map(resizeIndex),
+      right: row.right.map(resizeIndex),
+    });
+    return {
+      ...layout,
+      row1: resizeIndexes(layout.row1),
+      row2: resizeIndexes(layout.row2),
+    };
   });
 
   const maxBranchLen = () => {
