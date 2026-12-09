@@ -750,6 +750,24 @@ describe("store", () => {
       expect(filtered.map((f) => f.session.id)).toEqual(["s3", "s2"]);
     });
 
+    it("keeps an idle row for the window the user is in", () => {
+      const store = createTUIStore({ groupBy: "none", hideIdle: true });
+      store.actions.setSessions([
+        createMockSession({ id: "idle", status: "idle", tmuxPane: "%1" }),
+        createMockSession({ id: "working", status: "working", tmuxPane: "%2" }),
+      ]);
+      const visible = () =>
+        store
+          .filteredSessions()
+          .map(({ session }) => session.id)
+          .sort();
+
+      expect(visible()).toEqual(["working"]);
+
+      store.actions.setActivePaneId("%1");
+      expect(visible()).toEqual(["idle", "working"]);
+    });
+
     it("should show all sessions when disabled", () => {
       const store = createTUIStore({ groupBy: "none", hideIdle: true });
       store.actions.setSessions([
@@ -864,6 +882,24 @@ describe("store", () => {
 
       store.actions.reloadUIState({ stoppedOnly: false });
       expect(visible()).toEqual(["unread", "waiting", "working"]);
+    });
+
+    it("keeps the row of the window the user is in", () => {
+      const store = createTUIStore({ groupBy: "none", stoppedOnly: true });
+      store.actions.setSessions([
+        createMockSession({ id: "idle", status: "idle", tmuxPane: "%1" }),
+        createMockSession({ id: "working", status: "working", tmuxPane: "%2" }),
+      ]);
+      const visible = () =>
+        store
+          .filteredSessions()
+          .map(({ session }) => session.id)
+          .sort();
+
+      expect(visible()).toEqual(["idle"]);
+
+      store.actions.setActivePaneId("%2");
+      expect(visible()).toEqual(["idle", "working"]);
     });
 
     it("persists only the stopped toggle and applies unrelated reloads while queued", async () => {
