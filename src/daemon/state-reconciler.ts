@@ -2,7 +2,10 @@ import {
   PANE_IDLE_THRESHOLD_MS,
   STALE_PERMISSION_GRACE_MS,
   SUBAGENT_STALE_TIMEOUT_MS,
+  isCcmuxPane,
 } from "../lib/config";
+import { PANE_FIELD_SEP } from "../lib/tmux-format";
+import { listWindowPanes, resolveFocusedPane } from "./focused-pane";
 import type { AgentDef } from "../lib/agents";
 import type {
   ProcessInfo,
@@ -539,21 +542,46 @@ async function reconcileAttentionStates(deps: ReconcilerDeps): Promise<void> {
 }
 
 /**
- * Live tmux query for the currently active pane, shared by the reconciler's
- * own attention-tracking arm, the finish-time attention verdict
+ * Live tmux query for the pane the user is looking at, shared by the
+ * reconciler's own attention-tracking arm, the finish-time attention verdict
  * (`src/daemon/attention-transitions.ts`), and the daemon notifier's
  * focus-suppression check (`src/daemon/notifier.ts`), each via its
  * `getActivePaneId` dep.
+ *
+ * tmux answers with the current window's ACTIVE pane, which is a ccmux
+ * surface whenever the user last typed into the sidebar (see
+ * `resolveFocusedPane`). Such a pane hosts no session, so every consumer
+ * would read the answer as "not looking at any agent": the viewed session
+ * stayed unread and its notification kept firing. `isSessionPane` lets the
+ * caller resolve the ccmux pane to its window's session pane; without it the
+ * window's single non-ccmux pane is used.
  */
-export async function getActivePaneId(): Promise<string | null> {
+export async function getActivePaneId(
+  options: {
+    isSessionPane?: (paneId: string) => boolean;
+  } = {},
+): Promise<string | null> {
   try {
-    const proc = Bun.spawn(tmuxArgv("display-message", "-p", "#{pane_id}"), {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const output = await new Response(proc.stdout).text();
-    const paneId = output.trim();
-    return paneId || null;
+    const proc = Bun.spawn(
+      tmuxArgv(
+        "display-message",
+        "-p",
+        ["#{pane_id}", "#{pane_title}"].join(PANE_FIELD_SEP),
+      ),
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const output = (await new Response(proc.stdout).text()).trim();
+    if (!output) return null;
+    const [paneId, ...title] = output.split(PANE_FIELD_SEP);
+    if (!paneId) return null;
+
+    const reported = { paneId, paneTitle: title.join(PANE_FIELD_SEP) || null };
+    if (!isCcmuxPane(reported.paneTitle)) return reported.paneId;
+    return resolveFocusedPane(
+      reported,
+      await listWindowPanes(reported.paneId),
+      options.isSessionPane,
+    );
   } catch {
     return null;
   }

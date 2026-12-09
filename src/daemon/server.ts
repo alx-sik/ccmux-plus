@@ -7,7 +7,6 @@ import {
   HEARTBEAT_INTERVAL_MS,
   MAX_SEND_PASTE_CHARS,
   MAX_SEND_TEXT_CHARS,
-  isCcmuxPane,
   PREFS_FILE,
   resolvedHomeDir,
 } from "../lib/config";
@@ -28,6 +27,7 @@ import {
   sendPromptToPane,
 } from "./pane-io";
 import { showsIdleClaudeComposer } from "./pane-classify";
+import { resolveFocusedPane, type FocusPane } from "./focused-pane";
 import { resolveSessionRef } from "./session-ref";
 import type { SessionRefResolution } from "./session-ref";
 import { MAX_TURNS, parseTurnsField, renderTurns } from "./transcript-read";
@@ -1335,6 +1335,24 @@ export class DaemonServer {
 
     // Fall back to pane ID lookup
     return this.sessionManager.getSessions().find((s) => s.tmuxPane === id);
+  }
+
+  /**
+   * The panes sharing a pane's window, from the last pane scan. Empty when the
+   * scan does not know the pane (no window id), which focus resolution reads
+   * exactly like a window with nothing to resolve.
+   */
+  private windowPanesOf(pane: TmuxPane | undefined): FocusPane[] {
+    const windowId = pane?.windowId;
+    if (!windowId) return [];
+
+    const panes: FocusPane[] = [];
+    for (const other of this.getPaneCache().values()) {
+      if (other.windowId === windowId) {
+        panes.push({ paneId: other.paneId, paneTitle: other.paneTitle });
+      }
+    }
+    return panes;
   }
 
   /**
@@ -2729,19 +2747,31 @@ export class DaemonServer {
       );
     }
 
-    // Skip broadcasting if the focused pane belongs to ccmux (sidebar, picker, etc.)
+    // A ccmux surface (sidebar, picker) hosts no session, but it shares its
+    // WINDOW with the one the user is looking at — and tmux reports the
+    // window's active pane, which is the surface itself whenever that was the
+    // last thing focused there. Resolve it to the window's session pane so
+    // switching back to such a window highlights its row instead of leaving
+    // the previously focused window's row highlighted. No single session
+    // (a ccmux-only window, or a split with several agents) is no answer:
+    // keep what we had.
     const paneInfo = this.getPaneCache().get(paneId);
-    if (isCcmuxPane(paneInfo?.paneTitle ?? null)) {
+    const focusedPaneId = resolveFocusedPane(
+      { paneId, paneTitle: paneInfo?.paneTitle ?? null },
+      this.windowPanesOf(paneInfo),
+      (id) => this.sessionManager.getSessions().some((s) => s.tmuxPane === id),
+    );
+    if (focusedPaneId === null) {
       return Response.json({ success: true, sessionId: null }, { headers });
     }
 
     // Dedup identical consecutive focus events (caller discards the response)
-    if (paneId === this.lastActivePaneId) {
+    if (focusedPaneId === this.lastActivePaneId) {
       return Response.json({ success: true }, { headers });
     }
-    this.lastActivePaneId = paneId;
+    this.lastActivePaneId = focusedPaneId;
 
-    const session = this.resolveSession(paneId);
+    const session = this.resolveSession(focusedPaneId);
     const sessionId = session?.id ?? null;
 
     if (sessionId !== null) {
@@ -2773,7 +2803,7 @@ export class DaemonServer {
       type: "active_pane",
       timestamp: new Date().toISOString(),
       sessionId,
-      paneId,
+      paneId: focusedPaneId,
     });
 
     return Response.json({ success: true, sessionId }, { headers });
