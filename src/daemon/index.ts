@@ -346,12 +346,12 @@ export class Daemon {
     this.attentionTransitions = new AttentionTransitions({
       sessionManager: this.sessionManager,
       tracker: this.attentionTracker,
-      getActivePaneId,
+      getActivePaneId: () => this.getFocusedPaneId(),
     });
 
     this.notifier = new Notifier({
       sessionManager: this.sessionManager,
-      getActivePaneId,
+      getActivePaneId: () => this.getFocusedPaneId(),
       isTerminalFrontmost: () => isTerminalFrontmost(getActiveTmuxClientPid),
       getPrefs: getPreferences,
       deliver: notifyDelivery.deliver,
@@ -1351,9 +1351,23 @@ export class Daemon {
     }
   }
 
+  /**
+   * The pane the user is looking at, with a ccmux surface resolved to the
+   * session pane it shares a window with (see `resolveFocusedPane`). Every
+   * consumer compares the answer against `session.tmuxPane`, so it has to
+   * name a session pane to mean anything.
+   */
+  private async getFocusedPaneId(): Promise<string | null> {
+    return getActivePaneId({
+      isSessionPane: (paneId) =>
+        this.sessionManager.getSessions().some((s) => s.tmuxPane === paneId),
+    });
+  }
+
   private buildReconcilerDeps(): ReconcilerDeps {
     return {
       sessionManager: this.sessionManager,
+      getActivePaneId: () => this.getFocusedPaneId(),
       // Fold the debounce check across every Claude watcher: an extra
       // config-dir watcher records freshness on its own `lastProcessedAt`, so
       // consulting only the primary would let second-account sessions bypass

@@ -79,7 +79,7 @@ import { runGit } from "./worktree-git";
 import * as worktreeList from "./worktree-list";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
-import { resolvedHomeDir } from "../lib/config";
+import { resolvedHomeDir, SIDEBAR_PANE_TITLE } from "../lib/config";
 import type { sendLiteralToPane, sendPromptToPane } from "./pane-io";
 import { MAX_SPAWN_PROMPT_BYTES } from "./spawn-command";
 
@@ -2447,6 +2447,105 @@ describe("DaemonServer", () => {
         expect(data.success).toBe(true);
         expect(data.sessionId).toBeNull();
       }
+    });
+
+    it("resolves a focused ccmux pane to the session pane in its window", async () => {
+      // The reported pane is the sidebar, because tmux reports a window's
+      // ACTIVE pane and the sidebar was the last thing focused there. The row
+      // that must light up is the one beside it.
+      const paneCache = new Map<string, TmuxPane>();
+      paneCache.set(
+        "%5",
+        fakePane({
+          paneId: "%5",
+          paneTitle: SIDEBAR_PANE_TITLE,
+          windowId: "@1",
+        }),
+      );
+      paneCache.set(
+        "%6",
+        fakePane({ paneId: "%6", paneTitle: "OC | task", windowId: "@1" }),
+      );
+      const { manager, internals } = createServer(undefined, paneCache);
+      manager.createSession(
+        "s1",
+        "/Users/test/.claude/projects/-Users-test-proj/s1.jsonl",
+      );
+      manager.setTmuxPane("s1", "%6");
+
+      const broadcast: unknown[] = [];
+      (
+        internals as unknown as { broadcastEvent: (e: unknown) => void }
+      ).broadcastEvent = (e) => broadcast.push(e);
+
+      const response = await postActivePane(internals, "%5");
+      const data = (await response.json()) as {
+        success: boolean;
+        sessionId: string | null;
+      };
+
+      expect(data.success).toBe(true);
+      expect(data.sessionId).toBe("s1");
+      expect(internals.lastActivePaneId).toBe("%6");
+      expect(broadcast).toEqual([
+        expect.objectContaining({
+          type: "active_pane",
+          sessionId: "s1",
+          paneId: "%6",
+        }),
+      ]);
+    });
+
+    it("keeps the previous focus when a ccmux pane's window holds several sessions", async () => {
+      const paneCache = new Map<string, TmuxPane>();
+      paneCache.set(
+        "%5",
+        fakePane({
+          paneId: "%5",
+          paneTitle: SIDEBAR_PANE_TITLE,
+          windowId: "@1",
+        }),
+      );
+      paneCache.set("%6", fakePane({ paneId: "%6", windowId: "@1" }));
+      paneCache.set("%7", fakePane({ paneId: "%7", windowId: "@1" }));
+      const { manager, internals } = createServer(undefined, paneCache);
+      manager.createSession(
+        "s1",
+        "/Users/test/.claude/projects/-Users-test-proj/s1.jsonl",
+      );
+      manager.setTmuxPane("s1", "%6");
+      manager.createSession(
+        "s2",
+        "/Users/test/.claude/projects/-Users-test-proj/s2.jsonl",
+      );
+      manager.setTmuxPane("s2", "%7");
+      internals.lastActivePaneId = "%10";
+
+      const response = await postActivePane(internals, "%5");
+      const data = (await response.json()) as { sessionId: string | null };
+
+      expect(data.sessionId).toBeNull();
+      expect(internals.lastActivePaneId).toBe("%10");
+    });
+
+    it("keeps the previous focus for a ccmux pane in a window with no session", async () => {
+      const paneCache = new Map<string, TmuxPane>();
+      paneCache.set(
+        "%5",
+        fakePane({
+          paneId: "%5",
+          paneTitle: SIDEBAR_PANE_TITLE,
+          windowId: "@1",
+        }),
+      );
+      const { internals } = createServer(undefined, paneCache);
+      internals.lastActivePaneId = "%10";
+
+      const response = await postActivePane(internals, "%5");
+      const data = (await response.json()) as { sessionId: string | null };
+
+      expect(data.sessionId).toBeNull();
+      expect(internals.lastActivePaneId).toBe("%10");
     });
 
     it("should dedup consecutive identical pane IDs", async () => {
