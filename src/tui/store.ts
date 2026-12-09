@@ -1498,10 +1498,19 @@ export function createTUIStore(options: TUIStoreOptions = {}) {
       : all;
     const stoppedOnly = state.stoppedOnly;
     if (!stoppedOnly && !state.hideIdle) return sorted;
+    // The row of the window the user is in survives the filter: it is where
+    // the active marker lands, and a marker with no row to sit on reads as
+    // "the wrong window is highlighted" — or, once the focus moves there, as
+    // none at all. These filters cut noise, not the session being looked at.
+    const activePaneId = state.activePaneId;
+    const isActivePane = (s: EnrichedSession) =>
+      s.tmuxPane !== null && s.tmuxPane === activePaneId;
     const filtered = sorted.filter(
       stoppedOnly
-        ? (s) => s.status === "idle" || s.status === "waiting"
-        : (s) => s.status !== "idle" || s.attentionState !== null,
+        ? (s) =>
+            s.status === "idle" || s.status === "waiting" || isActivePane(s)
+        : (s) =>
+            s.status !== "idle" || s.attentionState !== null || isActivePane(s),
     );
     // Preserve reference when filter removes nothing to avoid downstream recomputation
     return filtered.length === sorted.length ? sorted : filtered;
