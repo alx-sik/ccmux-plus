@@ -1212,7 +1212,7 @@ function showsWorkingCodexFooter(visible: string): boolean {
   const composer = lines.findLastIndex((line) => /^\s*[›❯](?:\s|$)/.test(line));
   const end = composer === -1 ? lines.length : composer;
   const footer =
-    /^\s*•\s+(?:Working|Reviewing approval request) \((?:\d+[hms]\s*)+• (?:esc|ctrl\+c) to interrupt\)(?:\s*·.*)?\s*$/i;
+    /^\s*•\s+.+? \((?:\d+[hms]\s*)+• (?:esc|ctrl\+c) to interrupt\)(?:\s*·.*)?\s*$/i;
   const finished = /^\s*[•─]+\s+Worked for\s+\d/i;
   const latest = lines
     .slice(Math.max(0, end - 5), end)

@@ -43,7 +43,7 @@ Per-tick the reconciler assembles a slightly different source set:
 
 A safety net: if the process PID is unknown (off-path session, crashed parent), log-file mtime caps a stale "working" to `idle` after 10 minutes (`status-machine.ts`).
 
-**Codex viewport evidence.** With a linked JSONL and no hook marker, a live working footer can temporarily lift an idle log state. The reconciler uses the visible pane and rechecks it until the footer clears. A failed capture preserves the previous result. Neutral JSONL appends update metadata while the viewport signal remains separate. Explicit task events and newly arrived markers can supersede it.
+**Codex viewport evidence.** With a linked JSONL and no hook marker, a live working footer can temporarily lift an idle log state. Codex can change the progress title mid-turn, so the reconciler recognizes the timer and interrupt prompt near the composer regardless of the title. It uses the visible pane and rechecks it until the footer clears. A failed capture preserves the previous result. Neutral JSONL appends update metadata while the viewport signal remains separate. Explicit task events and newly arrived markers can supersede it.
 
 **Claude native activity.** A scan reads `claude agents --json` when Claude processes are present. A recent interactive busy observation must match the transcript UUID, process start time, PID and pane. The session manager shares that temporary working signal with the API, handoff eligibility and completion guards. Waiting and attention remain authoritative. Expiry clears the temporary signal without creating a completion edge. Handoffs queued by that signal require a positively idle Claude composer before delivery.
 
