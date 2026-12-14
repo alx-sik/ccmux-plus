@@ -1674,6 +1674,23 @@ describe("reconcileAll", () => {
       expect(sessionManager.getSession(id)?.status).toBe("idle");
     });
 
+    it("keeps working when Codex switches to a custom progress title", async () => {
+      const { id, tick } = setup();
+      let visible = `• Working (25m 11s • esc to interrupt)\n\n${composer}`;
+      mockCapturePane = async () => visible;
+
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("working");
+
+      visible = `• Preparing parser patch (25m 12s • esc to interrupt)\n\n${composer}`;
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("working");
+
+      visible = idleScreen;
+      await tick();
+      expect(sessionManager.getSession(id)?.status).toBe("idle");
+    });
+
     it("keeps live permission waits ahead of terminal working", async () => {
       const { id, tick } = setup();
       let visible = activeScreen;
